@@ -1,0 +1,47 @@
+From: ecbob <ecbob@localhost>
+Subject: [PATCH 4/4] drm/i915: auto-select Raydium BD by mode refresh rate
+
+huawei_ddic_fps default changes from 5 (fixed 60 Hz) to -2 (auto).
+When auto, the post-DSC BD selector is chosen from the committing
+mode's refresh rate: >= 100 Hz -> BD00 (120 Hz), otherwise BD05
+(60 Hz), matching the DRR-WXX panel's measured mapping.
+Explicit values (>= 0) still force a fixed selector; -1 disables it.
+
+diff --git a/drivers/gpu/drm/i915/display/intel_vdsc.c b/drivers/gpu/drm/i915/display/intel_vdsc.c
+--- a/drivers/gpu/drm/i915/display/intel_vdsc.c
++++ b/drivers/gpu/drm/i915/display/intel_vdsc.c
+@@ -952,6 +952,16 @@ void intel_dsc_dsi_pps_write(struct intel_encoder *encoder,
+ 	if (huawei_drr_wxx) {
+ 		int ddic_fps = READ_ONCE(i915_modparams.huawei_ddic_fps);
+ 
++		/* -2: auto-select BD by the committing mode's refresh rate
++		 * (DRR-WXX: BD00 = 120 Hz, BD05 = 60 Hz). */
++		if (ddic_fps == -2) {
++			const struct drm_display_mode *am = &crtc_state->hw.adjusted_mode;
++
++			ddic_fps = am->clock * 1000 / (am->crtc_htotal * am->crtc_vtotal) >= 100 ? 0 : 5;
++		}
++
+ 		/*
+ 		 * The VBT treats the cascaded DDICs as a lock-step pair: every
+diff --git a/drivers/gpu/drm/i915/i915_params.c b/drivers/gpu/drm/i915/i915_params.c
+--- a/drivers/gpu/drm/i915/i915_params.c
++++ b/drivers/gpu/drm/i915/i915_params.c
+@@ -136,8 +136,8 @@ i915_param_named(huawei_panel_dsc_mode, int, 0600,
+ i915_param_named(huawei_ddic_fps, int, 0600,
+ 		 "Huawei DRR-WXX post-DSC Raydium BD selector: "
+-		 "5=60 Hz on DRR-WXX (default), 0=120 Hz, -1=do not send");
++		 "-2=auto by mode vrefresh (default), 5=60 Hz, 0=120 Hz, -1=do not send");
+ 
+ i915_param_named(huawei_reset_profile, int, 0600,
+diff --git a/drivers/gpu/drm/i915/i915_params.h b/drivers/gpu/drm/i915/i915_params.h
+--- a/drivers/gpu/drm/i915/i915_params.h
++++ b/drivers/gpu/drm/i915/i915_params.h
+@@ -61,7 +61,7 @@
+ 	param(int, huawei_pps_width, 2560, 0600) \
+ 	param(int, huawei_panel_dsc_mode, 3, 0600) \
+-	param(int, huawei_ddic_fps, 5, 0600) \
++	param(int, huawei_ddic_fps, -2, 0600) \
+ 	param(int, huawei_reset_profile, 0, 0600) \
+ 	/* leave bools at the end to not create holes */ \
+ 	param(bool, huawei_soft_blank, true, 0600) \

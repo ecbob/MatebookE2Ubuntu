@@ -1,0 +1,2019 @@
+# HUAWEI MateBook E 2023 (DRR-WXX) OLED cumulative research patch, revision 0023.
+#
+# Base: Linux v7.2 after 0001-drm-i915-dsi-preserve-firmware-state.patch.
+# Hardware: Alder Lake-UP4, dual-link command-mode DSI, DSC,
+#           Raydium RM69380 + RM692E6 cascade.
+#
+# This exact source state built i915 srcversion 3BA6400028BC5421E30DE4E and
+# completed the first successful DPMS off/on test on 2026-09-03.  It retains
+# diagnostic and failed full-reinit experiment controls; huawei_soft_blank=1
+# selects the validated DCS 0x28/0x29 state-preserving path by default.
+
+diff --git a/drivers/gpu/drm/i915/display/icl_dsi.c b/drivers/gpu/drm/i915/display/icl_dsi.c
+index 8453f71dfe9c3ed5b188ad28616c8435b9375ea9..29815948a17dd185b0a8fd6b2d9a31de44a8cbfa 100644
+--- a/drivers/gpu/drm/i915/display/icl_dsi.c
++++ b/drivers/gpu/drm/i915/display/icl_dsi.c
+@@ -25,8 +25,11 @@
+  *   Jani Nikula <jani.nikula@intel.com>
+  */
+ 
++#include <linux/dmi.h>
+ #include <linux/iopoll.h>
+ 
++#include <video/mipi_display.h>
++
+ #include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_fixed.h>
+@@ -36,6 +39,7 @@
+ 
+ #include "icl_dsi.h"
+ #include "icl_dsi_regs.h"
++#include "i915_params.h"
+ #include "intel_atomic.h"
+ #include "intel_backlight.h"
+ #include "intel_backlight_regs.h"
+@@ -45,6 +49,7 @@
+ #include "intel_crtc.h"
+ #include "intel_ddi.h"
+ #include "intel_de.h"
++#include "intel_display.h"
+ #include "intel_display_regs.h"
+ #include "intel_display_utils.h"
+ #include "intel_dsi.h"
+@@ -56,6 +61,80 @@
+ #include "skl_scaler.h"
+ #include "skl_universal_plane.h"
+ 
++#define DSI_CMD_DRAIN_TIMEOUT_US		100
++#define DSI_ULPS_ENTRY_TIMEOUT_US	10
++#define HUAWEI_DSI_CMD_DRAIN_TIMEOUT_US	5000
++#define HUAWEI_DSI_ULPS_TIMEOUT_US	2500
++
++bool huawei_drr_wxx_platform(struct intel_display *display)
++{
++	return display->platform.alderlake_p &&
++		dmi_match(DMI_SYS_VENDOR, "HUAWEI") &&
++		(dmi_match(DMI_PRODUCT_NAME, "DRR-WXX") ||
++		 dmi_match(DMI_BOARD_NAME, "DRR-WXX"));
++}
++
++static bool huawei_drr_wxx_device(struct intel_display *display)
++{
++	return huawei_drr_wxx_platform(display);
++}
++
++bool huawei_drr_wxx_soft_blank_quirk(const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(crtc_state);
++
++	return READ_ONCE(i915_modparams.huawei_soft_blank) &&
++		huawei_drr_wxx_platform(display) &&
++		intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DSI) &&
++		crtc_state->dsc.compression_enable &&
++		crtc_state->hw.adjusted_mode.crtc_hdisplay == 2560 &&
++		crtc_state->hw.adjusted_mode.crtc_vdisplay == 1600;
++}
++
++bool huawei_drr_wxx_quirk_in_state(struct intel_atomic_state *state)
++{
++	struct intel_display *display = to_intel_display(state);
++	struct intel_crtc_state *old_crtc_state, *new_crtc_state;
++	struct intel_crtc *crtc;
++
++	if (!huawei_drr_wxx_platform(display))
++		return false;
++
++	/* Also freeze shared resources during unrelated commits while blanked. */
++	if (huawei_drr_wxx_is_soft_blanked(display))
++		return true;
++
++	for_each_oldnew_intel_crtc_in_state(state, crtc, old_crtc_state,
++					    new_crtc_state)
++		if (huawei_drr_wxx_soft_blank_quirk(old_crtc_state) ||
++		    huawei_drr_wxx_soft_blank_quirk(new_crtc_state))
++			return true;
++
++	return false;
++}
++
++bool huawei_drr_wxx_is_soft_blanked(struct intel_display *display)
++{
++	struct intel_encoder *encoder;
++
++	if (!huawei_drr_wxx_platform(display))
++		return false;
++
++	for_each_intel_encoder(display->drm, encoder) {
++		if (encoder->type == INTEL_OUTPUT_DSI &&
++		    enc_to_intel_dsi(encoder)->huawei_soft_blanked)
++			return true;
++	}
++
++	return false;
++}
++
++static unsigned int dsi_cmd_drain_timeout_us(struct intel_display *display)
++{
++	return huawei_drr_wxx_device(display) ?
++		HUAWEI_DSI_CMD_DRAIN_TIMEOUT_US : DSI_CMD_DRAIN_TIMEOUT_US;
++}
++
+ static int header_credits_available(struct intel_display *display,
+ 				    enum transcoder dsi_trans)
+ {
+@@ -77,9 +156,13 @@ static bool wait_for_header_credits(struct intel_display *display,
+ 
+ 	ret = poll_timeout_us(available = header_credits_available(display, dsi_trans),
+ 			      available >= hdr_credit,
+-			      10, 100, false);
++			      10, dsi_cmd_drain_timeout_us(display), false);
+ 	if (ret) {
+-		drm_err(display->drm, "DSI header credits not released\n");
++		drm_err(display->drm,
++			"DSI port %c header credits not released: need=%d available=%d TXCTL=%08x\n",
++			dsi_trans == TRANSCODER_DSI_0 ? 'A' : 'B',
++			hdr_credit, available,
++			intel_de_read(display, DSI_CMD_TXCTL(dsi_trans)));
+ 		return false;
+ 	}
+ 
+@@ -93,9 +176,13 @@ static bool wait_for_payload_credits(struct intel_display *display,
+ 
+ 	ret = poll_timeout_us(available = payload_credits_available(display, dsi_trans),
+ 			      available >= payld_credit,
+-			      10, 100, false);
++			      10, dsi_cmd_drain_timeout_us(display), false);
+ 	if (ret) {
+-		drm_err(display->drm, "DSI payload credits not released\n");
++		drm_err(display->drm,
++			"DSI port %c payload credits not released: need=%d available=%d TXCTL=%08x\n",
++			dsi_trans == TRANSCODER_DSI_0 ? 'A' : 'B',
++			payld_credit, available,
++			intel_de_read(display, DSI_CMD_TXCTL(dsi_trans)));
+ 		return false;
+ 	}
+ 
+@@ -110,7 +197,44 @@ static enum transcoder dsi_port_to_transcoder(enum port port)
+ 		return TRANSCODER_DSI_1;
+ }
+ 
+-static void wait_for_cmds_dispatched_to_panel(struct intel_encoder *encoder)
++/*
++ * DRR-WXX has two independently queued DSI hosts feeding a cascaded
++ * RM69380 master and RM692E6 slave. The VBT alternates every packet A, B,
++ * but gen11_dsi_host_transfer() normally returns after merely enqueueing the
++ * header. With this experiment enabled, make that alternation physical: the
++ * packet must leave A before the matching packet can be submitted to B.
++ */
++static bool
++huawei_drr_wxx_wait_for_packet_idle(struct intel_dsi_host *host)
++{
++	struct intel_dsi *intel_dsi = host->intel_dsi;
++	struct intel_display *display = to_intel_display(&intel_dsi->base);
++	enum transcoder dsi_trans = dsi_port_to_transcoder(host->port);
++	int ret;
++
++	if (!huawei_drr_wxx_device(display) ||
++	    !READ_ONCE(i915_modparams.huawei_vbt_serialize))
++		return true;
++
++	if (!wait_for_header_credits(display, dsi_trans, MAX_HEADER_CREDIT) ||
++	    !wait_for_payload_credits(display, dsi_trans, MAX_PLOAD_CREDIT))
++		return false;
++
++	ret = intel_de_wait_for_clear_us(display, DSI_LP_MSG(dsi_trans),
++					 LPTX_IN_PROGRESS,
++					 dsi_cmd_drain_timeout_us(display));
++	if (ret) {
++		drm_err(display->drm,
++			"DSI port %c packet serialization timed out: LP_MSG=%08x\n",
++			port_name(host->port),
++			intel_de_read(display, DSI_LP_MSG(dsi_trans)));
++		return false;
++	}
++
++	return true;
++}
++
++void intel_dsi_wait_for_cmds_dispatched_to_panel(struct intel_encoder *encoder)
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+ 	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
+@@ -148,11 +272,52 @@ static void wait_for_cmds_dispatched_to_panel(struct intel_encoder *encoder)
+ 		dsi_trans = dsi_port_to_transcoder(port);
+ 
+ 		ret = intel_de_wait_for_clear_us(display,
+-						 DSI_LP_MSG(dsi_trans),
+-						 LPTX_IN_PROGRESS, 20);
++					 DSI_LP_MSG(dsi_trans),
++					 LPTX_IN_PROGRESS,
++					 dsi_cmd_drain_timeout_us(display));
+ 		if (ret)
+-			drm_err(display->drm, "LPTX bit not cleared\n");
++			drm_err(display->drm,
++				"DSI port %c LPTX bit not cleared: LP_MSG=%08x\n",
++				port_name(port),
++				intel_de_read(display, DSI_LP_MSG(dsi_trans)));
++	}
++}
++
++/*
++ * Send one DCS short command to both halves of the DRR-WXX cascaded panel.
++ *
++ * Keep this separate from the VBT DISPLAY_OFF sequence: that sequence sends
++ * 0x10 (Sleep In) after 0x28, while the firmware provides no standalone
++ * DISPLAY_ON sequence containing the matching 0x11 (Sleep Out).  A soft
++ * blank must therefore transmit only 0x28/0x29 and leave the DDIC pair in
++ * sleep-out state.
++ */
++static void huawei_drr_wxx_dcs_short_pair(struct intel_encoder *encoder,
++					  u8 command, const char *name)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	enum port port;
++
++	for_each_dsi_port(port, intel_dsi->ports) {
++		struct mipi_dsi_device *dsi = intel_dsi->dsi_hosts[port]->device;
++		unsigned long mode_flags = dsi->mode_flags;
++		u8 channel = dsi->channel;
++		int ret;
++
++		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++		dsi->channel = 0;
++		ret = mipi_dsi_dcs_write_buffer(dsi, &command, sizeof(command));
++		dsi->channel = channel;
++		dsi->mode_flags = mode_flags;
++
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: soft %s port %c LP command=%02x ret=%d\n",
++			 name, port_name(port), command, ret);
+ 	}
++
++	/* Keep the cascaded master/slave pair on the same command phase. */
++	intel_dsi_wait_for_cmds_dispatched_to_panel(encoder);
+ }
+ 
+ static int dsi_send_pkt_payld(struct intel_dsi_host *host,
+@@ -398,8 +563,15 @@ static void gen11_dsi_program_esc_clk_div(struct intel_encoder *encoder,
+ 	if (display->platform.alderlake_s || display->platform.alderlake_p) {
+ 		for_each_dsi_port(port, intel_dsi->ports) {
+ 			intel_de_write(display, ADL_MIPIO_DW(port, 8),
+-				       esc_clk_div_m_phy & TX_ESC_CLK_DIV_PHY);
++				       TX_ESC_CLK_DIV_PHY(esc_clk_div_m_phy));
+ 			intel_de_posting_read(display, ADL_MIPIO_DW(port, 8));
++
++			if (huawei_drr_wxx_device(display))
++				drm_info(display->drm,
++					 "Huawei DRR-WXX: programmed port %c TX escape clock divider phy=%u MIPIO8=%08x\n",
++					 port_name(port), esc_clk_div_m_phy,
++					 intel_de_read(display,
++						       ADL_MIPIO_DW(port, 8)));
+ 		}
+ 	}
+ }
+@@ -557,7 +729,7 @@ huawei_drr_wxx_firmware_phy_quirk(struct intel_encoder *encoder,
+ 	const struct drm_display_mode *mode =
+ 		&crtc_state->hw.adjusted_mode;
+ 
+-	return display->platform.alderlake_p &&
++	return huawei_drr_wxx_device(display) &&
+ 		intel_dsi->dual_link &&
+ 		is_cmd_mode(intel_dsi) &&
+ 		crtc_state->dsc.compression_enable &&
+@@ -565,6 +737,398 @@ huawei_drr_wxx_firmware_phy_quirk(struct intel_encoder *encoder,
+ 		mode->crtc_vdisplay == 1600;
+ }
+ 
++/*
++ * Huawei MateBook E 2023 (DRR-WXX): the firmware programs the DSI
++ * transcoder timings, DSS splitter and periodic command update with
++ * values i915 cannot recompute (a re-enable with recomputed values
++ * leaves the panel showing four garbled quadrants). Snapshot the
++ * firmware values while the inherited configuration is still
++ * untouched, so that a full re-enable can restore them verbatim.
++ */
++static void
++huawei_drr_wxx_dump_regs(struct intel_encoder *encoder,
++			 const struct intel_crtc_state *crtc_state,
++			 const char *tag);
++
++static void
++huawei_drr_wxx_snapshot_golden(struct intel_encoder *encoder,
++			       const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
++	enum port port;
++
++	if (!huawei_drr_wxx_firmware_phy_quirk(encoder, crtc_state) ||
++	    intel_dsi->huawei_golden.valid)
++		return;
++
++	for_each_dsi_port(port, intel_dsi->ports) {
++		enum transcoder trans = dsi_port_to_transcoder(port);
++		int idx = trans - TRANSCODER_DSI_0;
++
++		intel_dsi->huawei_golden.trans_htotal[idx] =
++			intel_de_read(display, TRANS_HTOTAL(display, trans));
++		intel_dsi->huawei_golden.trans_hsync[idx] =
++			intel_de_read(display, TRANS_HSYNC(display, trans));
++		intel_dsi->huawei_golden.trans_vtotal[idx] =
++			intel_de_read(display, TRANS_VTOTAL(display, trans));
++		intel_dsi->huawei_golden.trans_vblank[idx] =
++			intel_de_read(display, TRANS_VBLANK(display, trans));
++		intel_dsi->huawei_golden.trans_vsync[idx] =
++			intel_de_read(display, TRANS_VSYNC(display, trans));
++	}
++
++	intel_dsi->huawei_golden.dss_ctl1 =
++		intel_de_read(display, ICL_PIPE_DSS_CTL1(crtc->pipe));
++	intel_dsi->huawei_golden.dss_ctl2 =
++		intel_de_read(display, ICL_PIPE_DSS_CTL2(crtc->pipe));
++	intel_dsi->huawei_golden.cmd_frmctl =
++		intel_de_read(display, DSI_CMD_FRMCTL(PORT_A));
++
++	for_each_dsi_port(port, intel_dsi->ports) {
++		enum transcoder trans = dsi_port_to_transcoder(port);
++		int idx = trans - TRANSCODER_DSI_0;
++
++		intel_dsi->huawei_golden.intr_mask[idx] =
++			intel_de_read(display, DSI_INTR_MASK_REG(port));
++	}
++
++	/* Pipe DSC encoder state: firmware topology differs from i915's. */
++	{
++		u32 r0 = ICL_DSC0_RC_RANGE_PARAMETERS_0(crtc->pipe).reg;
++		u32 r1 = ICL_DSC1_RC_RANGE_PARAMETERS_0(crtc->pipe).reg;
++		u32 t0 = ICL_DSC0_RC_BUF_THRESH_0(crtc->pipe).reg;
++		u32 t1 = ICL_DSC1_RC_BUF_THRESH_0(crtc->pipe).reg;
++		unsigned int i;
++
++		/* ADL-P implements PPS 0..10 and PPS 16 only. */
++		for (i = 0; i <= 10; i++) {
++			intel_dsi->huawei_golden.pps_a[i] =
++				intel_de_read(display, ICL_DSC0_PPS(crtc->pipe, i));
++			intel_dsi->huawei_golden.pps_c[i] =
++				intel_de_read(display, ICL_DSC1_PPS(crtc->pipe, i));
++		}
++		intel_dsi->huawei_golden.pps_a[16] =
++			intel_de_read(display, ICL_DSC0_PPS(crtc->pipe, 16));
++		intel_dsi->huawei_golden.pps_c[16] =
++			intel_de_read(display, ICL_DSC1_PPS(crtc->pipe, 16));
++
++		for (i = 0; i < 8; i++) {
++			intel_dsi->huawei_golden.rc_range_a[i] =
++				intel_de_read(display, _MMIO(r0 + i * 4));
++			intel_dsi->huawei_golden.rc_range_c[i] =
++				intel_de_read(display, _MMIO(r1 + i * 4));
++		}
++		for (i = 0; i < 4; i++) {
++			intel_dsi->huawei_golden.rc_thresh_a[i] =
++				intel_de_read(display, _MMIO(t0 + i * 4));
++			intel_dsi->huawei_golden.rc_thresh_c[i] =
++				intel_de_read(display, _MMIO(t1 + i * 4));
++		}
++	}
++
++	intel_dsi->huawei_golden.pipe_misc =
++		intel_de_read(display, PIPE_MISC(crtc->pipe));
++
++	if (!intel_dsi->huawei_golden.trans_vtotal[0] ||
++	    intel_dsi->huawei_golden.trans_vtotal[0] == ~0u) {
++		drm_warn(display->drm,
++			 "Huawei DRR-WXX: golden snapshot reads back empty, not using it\n");
++		return;
++	}
++
++	intel_dsi->huawei_golden.valid = true;
++
++	huawei_drr_wxx_dump_regs(encoder, crtc_state, "boot");
++
++	drm_info(display->drm,
++		 "Huawei DRR-WXX: golden snapshot "
++		 "HTOTAL=%08x/%08x HSYNC=%08x/%08x "
++		 "VTOTAL=%08x/%08x VBLANK=%08x/%08x VSYNC=%08x/%08x "
++		 "DSS_CTL1=%08x DSS_CTL2=%08x CMD_FRMCTL=%08x\n",
++		 intel_dsi->huawei_golden.trans_htotal[0],
++		 intel_dsi->huawei_golden.trans_htotal[1],
++		 intel_dsi->huawei_golden.trans_hsync[0],
++		 intel_dsi->huawei_golden.trans_hsync[1],
++		 intel_dsi->huawei_golden.trans_vtotal[0],
++		 intel_dsi->huawei_golden.trans_vtotal[1],
++		 intel_dsi->huawei_golden.trans_vblank[0],
++		 intel_dsi->huawei_golden.trans_vblank[1],
++		 intel_dsi->huawei_golden.trans_vsync[0],
++		 intel_dsi->huawei_golden.trans_vsync[1],
++		 intel_dsi->huawei_golden.dss_ctl1,
++		 intel_dsi->huawei_golden.dss_ctl2,
++		 intel_dsi->huawei_golden.cmd_frmctl);
++}
++
++static bool
++huawei_drr_wxx_has_golden(struct intel_encoder *encoder,
++			  const struct intel_crtc_state *crtc_state)
++{
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++
++	return intel_dsi->huawei_golden.valid &&
++		huawei_drr_wxx_firmware_phy_quirk(encoder, crtc_state);
++}
++
++/* Transcoder timings; call while the DSI transcoders are disabled. */
++static void
++huawei_drr_wxx_restore_golden_timings(struct intel_encoder *encoder)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	enum port port;
++
++	for_each_dsi_port(port, intel_dsi->ports) {
++		enum transcoder trans = dsi_port_to_transcoder(port);
++		int idx = trans - TRANSCODER_DSI_0;
++
++		intel_de_write(display, TRANS_HTOTAL(display, trans),
++			       intel_dsi->huawei_golden.trans_htotal[idx]);
++		/* TRANS_HBLANK is reserved for DSI transcoders. */
++		intel_de_write(display, TRANS_HSYNC(display, trans),
++			       intel_dsi->huawei_golden.trans_hsync[idx]);
++		intel_de_write(display, TRANS_VTOTAL(display, trans),
++			       intel_dsi->huawei_golden.trans_vtotal[idx]);
++		intel_de_write(display, TRANS_VBLANK(display, trans),
++			       intel_dsi->huawei_golden.trans_vblank[idx]);
++		intel_de_write(display, TRANS_VSYNC(display, trans),
++			       intel_dsi->huawei_golden.trans_vsync[idx]);
++	}
++}
++
++/* DSS splitter; call after intel_dsc_enable(). */
++static void
++huawei_drr_wxx_restore_golden_dss(struct intel_encoder *encoder,
++				  const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
++	enum port port;
++
++	/*
++	 * intel_dsc_enable() has already enabled both encoders with JOINER_ENABLE.
++	 * Do not hot-switch that live topology to the firmware SPLITTER layout:
++	 * disable the encoders, program the complete golden state, then re-arm
++	 * them last, matching intel_dsc_enable()'s own programming order.
++	 */
++	intel_de_write(display, ICL_PIPE_DSS_CTL2(crtc->pipe), 0);
++	intel_de_posting_read(display, ICL_PIPE_DSS_CTL2(crtc->pipe));
++	intel_de_write(display, ICL_PIPE_DSS_CTL1(crtc->pipe),
++		       intel_dsi->huawei_golden.dss_ctl1);
++
++	/* firmware sets a bspec-only PIPE_MISC bit for this DSI pipe */
++	intel_de_write(display, PIPE_MISC(crtc->pipe),
++		       intel_dsi->huawei_golden.pipe_misc);
++
++	/* firmware leaves TE reporting unmasked on the slave link */
++	for_each_dsi_port(port, intel_dsi->ports) {
++		enum transcoder trans = dsi_port_to_transcoder(port);
++		int idx = trans - TRANSCODER_DSI_0;
++
++		intel_de_write(display, DSI_INTR_MASK_REG(port),
++			       intel_dsi->huawei_golden.intr_mask[idx]);
++	}
++
++	/* Restore every implemented ADL-P DSC programming register. */
++	{
++		u32 r0 = ICL_DSC0_RC_RANGE_PARAMETERS_0(crtc->pipe).reg;
++		u32 r1 = ICL_DSC1_RC_RANGE_PARAMETERS_0(crtc->pipe).reg;
++		u32 t0 = ICL_DSC0_RC_BUF_THRESH_0(crtc->pipe).reg;
++		u32 t1 = ICL_DSC1_RC_BUF_THRESH_0(crtc->pipe).reg;
++		int i;
++
++		for (i = 0; i <= 10; i++) {
++			intel_de_write(display, ICL_DSC0_PPS(crtc->pipe, i),
++				       intel_dsi->huawei_golden.pps_a[i]);
++			intel_de_write(display, ICL_DSC1_PPS(crtc->pipe, i),
++				       intel_dsi->huawei_golden.pps_c[i]);
++		}
++		intel_de_write(display, ICL_DSC0_PPS(crtc->pipe, 16),
++			       intel_dsi->huawei_golden.pps_a[16]);
++		intel_de_write(display, ICL_DSC1_PPS(crtc->pipe, 16),
++			       intel_dsi->huawei_golden.pps_c[16]);
++
++		for (i = 0; i < 8; i++) {
++			intel_de_write(display, _MMIO(r0 + i * 4),
++				       intel_dsi->huawei_golden.rc_range_a[i]);
++			intel_de_write(display, _MMIO(r1 + i * 4),
++				       intel_dsi->huawei_golden.rc_range_c[i]);
++		}
++		for (i = 0; i < 4; i++) {
++			intel_de_write(display, _MMIO(t0 + i * 4),
++				       intel_dsi->huawei_golden.rc_thresh_a[i]);
++			intel_de_write(display, _MMIO(t1 + i * 4),
++				       intel_dsi->huawei_golden.rc_thresh_c[i]);
++		}
++	}
++
++	/* Encoder enable is deliberately the final DSC write. */
++	intel_de_write(display, ICL_PIPE_DSS_CTL2(crtc->pipe),
++		       intel_dsi->huawei_golden.dss_ctl2);
++	intel_de_posting_read(display, ICL_PIPE_DSS_CTL2(crtc->pipe));
++
++	drm_info(display->drm,
++		 "Huawei DRR-WXX: cleanly re-armed golden DSC splitter state\n");
++}
++
++/*
++ * Dump the full DSI/DDIC host-side configuration for comparison
++ * between the inherited firmware state ("boot") and a full
++ * re-enable ("reinit").
++ */
++static void
++huawei_drr_wxx_dump_regs(struct intel_encoder *encoder,
++			 const struct intel_crtc_state *crtc_state,
++			 const char *tag)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
++	enum port port;
++
++	drm_info(display->drm,
++		 "Huawei DRR-WXX: [%s] DSS_CTL1=%08x DSS_CTL2=%08x FRMCTL_A=%08x FRMCTL_B=%08x\n",
++		 tag,
++		 intel_de_read(display, ICL_PIPE_DSS_CTL1(crtc->pipe)),
++		 intel_de_read(display, ICL_PIPE_DSS_CTL2(crtc->pipe)),
++		 intel_de_read(display, DSI_CMD_FRMCTL(PORT_A)),
++		 intel_de_read(display, DSI_CMD_FRMCTL(PORT_B)));
++
++	/* the firmware uses DPLL 1 for this panel */
++	drm_info(display->drm,
++		 "Huawei DRR-WXX: [%s] DPLL1: ENABLE=%08x CFGCR0=%08x CFGCR1=%08x DIV0=%08x\n",
++		 tag,
++		 intel_de_read(display, ICL_DPLL_ENABLE(1)),
++		 intel_de_read(display, TGL_DPLL_CFGCR0(1)),
++		 intel_de_read(display, TGL_DPLL_CFGCR1(1)),
++		 intel_de_read(display, TGL_DPLL0_DIV0(1)));
++
++	drm_info(display->drm,
++		 "Huawei DRR-WXX: [%s] CDCLK: ctl=%08x cdclk=%dkHz PIPE_MISC=%08x\n",
++		 tag,
++		 intel_de_read(display, CDCLK_CTL),
++		 display->cdclk.hw.cdclk,
++		 intel_de_read(display, PIPE_MISC(crtc->pipe)));
++
++	/* pipe DSC encoder PPS (DSC0 / DSC1) */
++	{
++		static const u8 pps_regs[] = {
++			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16,
++		};
++		unsigned int i;
++
++		for (i = 0; i < ARRAY_SIZE(pps_regs); i++) {
++			u8 pps = pps_regs[i];
++			u32 v0 = intel_de_read(display, ICL_DSC0_PPS(crtc->pipe, pps));
++			u32 v1 = intel_de_read(display, ICL_DSC1_PPS(crtc->pipe, pps));
++
++			if (!v0 && !v1)
++				continue;
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: [%s] pps%02d: %08x %08x\n",
++				 tag, pps, v0, v1);
++		}
++	}
++
++	/* DSC rate-control registers (DSC0 / DSC1) */
++	{
++		u32 r0 = ICL_DSC0_RC_RANGE_PARAMETERS_0(crtc->pipe).reg;
++		u32 r1 = ICL_DSC1_RC_RANGE_PARAMETERS_0(crtc->pipe).reg;
++		u32 t0 = ICL_DSC0_RC_BUF_THRESH_0(crtc->pipe).reg;
++		u32 t1 = ICL_DSC1_RC_BUF_THRESH_0(crtc->pipe).reg;
++		int i;
++
++		for (i = 0; i < 8; i++) {
++			u32 v0 = intel_de_read(display, _MMIO(r0 + i * 4));
++			u32 v1 = intel_de_read(display, _MMIO(r1 + i * 4));
++
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: [%s] rcrange%d: %08x %08x\n",
++				 tag, i, v0, v1);
++		}
++		for (i = 0; i < 4; i++) {
++			u32 v0 = intel_de_read(display, _MMIO(t0 + i * 4));
++			u32 v1 = intel_de_read(display, _MMIO(t1 + i * 4));
++
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: [%s] rcthresh%d: %08x %08x\n",
++				 tag, i, v0, v1);
++		}
++	}
++
++	for_each_dsi_port(port, intel_dsi->ports) {
++		enum transcoder trans = dsi_port_to_transcoder(port);
++
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: [%s] port %c: TRANSCONF=%08x DDI_FUNC_CTL=%08x DDI_FUNC_CTL2=%08x FUNC_CONF=%08x\n",
++			 tag, port_name(port),
++			 intel_de_read(display, TRANSCONF(display, trans)),
++			 intel_de_read(display, TRANS_DDI_FUNC_CTL(display, trans)),
++			 intel_de_read(display, TRANS_DDI_FUNC_CTL2(display, trans)),
++			 intel_de_read(display, DSI_TRANS_FUNC_CONF(trans)));
++
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: [%s] port %c: HTOTAL=%08x HSYNC=%08x VTOTAL=%08x VBLANK=%08x VSYNC=%08x\n",
++			 tag, port_name(port),
++			 intel_de_read(display, TRANS_HTOTAL(display, trans)),
++			 intel_de_read(display, TRANS_HSYNC(display, trans)),
++			 intel_de_read(display, TRANS_VTOTAL(display, trans)),
++			 intel_de_read(display, TRANS_VBLANK(display, trans)),
++			 intel_de_read(display, TRANS_VSYNC(display, trans)));
++
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: [%s] port %c: DPHY_CLK=%08x DSI_CLK=%08x DPHY_DATA=%08x DSI_DATA=%08x DPHY_TA=%08x T_INIT=%08x ESC=%08x MIPIO8=%08x\n",
++			 tag, port_name(port),
++			 intel_de_read(display, DPHY_CLK_TIMING_PARAM(port)),
++			 intel_de_read(display, DSI_CLK_TIMING_PARAM(port)),
++			 intel_de_read(display, DPHY_DATA_TIMING_PARAM(port)),
++			 intel_de_read(display, DSI_DATA_TIMING_PARAM(port)),
++			 intel_de_read(display, DPHY_TA_TIMING_PARAM(port)),
++			 intel_de_read(display, ICL_DSI_T_INIT_MASTER(port)),
++			 intel_de_read(display, ICL_DPHY_ESC_CLK_DIV(port)),
++			 intel_de_read(display, ADL_MIPIO_DW(port, 8)));
++	}
++
++	/*
++	 * D-PHY timing registers can match while the Combo-PHY analogue/lane
++	 * state differs. Capture the values touched by the Gen11 DSI PHY bring-up
++	 * so inherited firmware and a full re-enable can be compared directly.
++	 */
++	{
++		enum phy phy;
++
++		for_each_dsi_phy(phy, intel_dsi->phys) {
++			int lane;
++
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: [%s] PHY %c common: CL5=%08x CL10=%08x COMP0=%08x COMP3=%08x COMP8=%08x COMP9=%08x COMP10=%08x CHKN=%08x\n",
++				 tag, phy_name(phy),
++				 intel_de_read(display, ICL_PORT_CL_DW5(phy)),
++				 intel_de_read(display, ICL_PORT_CL_DW10(phy)),
++				 intel_de_read(display, ICL_PORT_COMP_DW0(phy)),
++				 intel_de_read(display, ICL_PORT_COMP_DW3(phy)),
++				 intel_de_read(display, ICL_PORT_COMP_DW8(phy)),
++				 intel_de_read(display, ICL_PORT_COMP_DW9(phy)),
++				 intel_de_read(display, ICL_PORT_COMP_DW10(phy)),
++				 intel_de_read(display, ICL_DPHY_CHKN(phy)));
++
++			for (lane = 0; lane < 4; lane++)
++				drm_info(display->drm,
++					 "Huawei DRR-WXX: [%s] PHY %c lane%d: PCS1=%08x TX2=%08x TX4=%08x TX5=%08x TX7=%08x TX8=%08x\n",
++					 tag, phy_name(phy), lane,
++					 intel_de_read(display, ICL_PORT_PCS_DW1_LN(lane, phy)),
++					 intel_de_read(display, ICL_PORT_TX_DW2_LN(lane, phy)),
++					 intel_de_read(display, ICL_PORT_TX_DW4_LN(lane, phy)),
++					 intel_de_read(display, ICL_PORT_TX_DW5_LN(lane, phy)),
++					 intel_de_read(display, ICL_PORT_TX_DW7_LN(lane, phy)),
++					 intel_de_read(display, ICL_PORT_TX_DW8_LN(lane, phy)));
++		}
++	}
++}
++
+ static void
+ gen11_dsi_setup_dphy_timings(struct intel_encoder *encoder,
+ 			     const struct intel_crtc_state *crtc_state)
+@@ -920,10 +1484,7 @@ gen11_dsi_set_transcoder_timings(struct intel_encoder *encoder,
+ 	u16 vtotal, vactive, vsync_start, vsync_end, vsync_shift;
+ 	int mul = 1, div = 1;
+ 	bool huawei_drr_wxx =
+-		display->platform.alderlake_p &&
+-		intel_dsi->dual_link == DSI_DUAL_LINK_FRONT_BACK &&
+-		adjusted_mode->crtc_hdisplay == 2560 &&
+-		adjusted_mode->crtc_vdisplay == 1600;
++		huawei_drr_wxx_firmware_phy_quirk(encoder, crtc_state);
+ 
+ 	/*
+ 	 * Adjust horizontal timings (htotal, hsync_start, hsync_end) to account
+@@ -1096,16 +1657,23 @@ static void gen11_dsi_enable_transcoder(struct intel_encoder *encoder)
+ 	enum port port;
+ 	enum transcoder dsi_trans;
+ 
++	/* Program both halves before waiting; dual-link state changes are coupled. */
+ 	for_each_dsi_port(port, intel_dsi->ports) {
+ 		dsi_trans = dsi_port_to_transcoder(port);
+ 		intel_de_rmw(display, TRANSCONF(display, dsi_trans), 0,
+ 			     TRANSCONF_ENABLE);
++	}
+ 
++	for_each_dsi_port(port, intel_dsi->ports) {
++		dsi_trans = dsi_port_to_transcoder(port);
+ 		/* wait for transcoder to be enabled */
+ 		if (intel_de_wait_for_set_ms(display, TRANSCONF(display, dsi_trans),
+ 					     TRANSCONF_STATE_ENABLE, 10))
+ 			drm_err(display->drm,
+-				"DSI transcoder not enabled\n");
++				"DSI port %c transcoder not enabled: TRANSCONF=%08x\n",
++				port_name(port),
++				intel_de_read(display,
++					      TRANSCONF(display, dsi_trans)));
+ 	}
+ }
+ 
+@@ -1254,10 +1822,15 @@ static void gen11_dsi_powerup_panel(struct intel_encoder *encoder)
+ 				"error setting max return pkt size%d\n", tmp);
+ 	}
+ 
++	if (huawei_drr_wxx_device(display) &&
++	    READ_ONCE(i915_modparams.huawei_vbt_serialize))
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: serializing every master/slave VBT packet\n");
++
+ 	intel_dsi_vbt_exec_sequence(intel_dsi, MIPI_SEQ_INIT_OTP);
+ 
+ 	/* ensure all panel commands dispatched before enabling transcoder */
+-	wait_for_cmds_dispatched_to_panel(encoder);
++	intel_dsi_wait_for_cmds_dispatched_to_panel(encoder);
+ }
+ 
+ static void gen11_dsi_pre_pll_enable(struct intel_atomic_state *state,
+@@ -1297,7 +1870,10 @@ static void gen11_dsi_pre_enable(struct intel_atomic_state *state,
+ 	intel_dsc_dsi_pps_write(encoder, pipe_config);
+ 
+ 	/* step6c: configure transcoder timings */
+-	gen11_dsi_set_transcoder_timings(encoder, pipe_config);
++	if (huawei_drr_wxx_has_golden(encoder, pipe_config))
++		huawei_drr_wxx_restore_golden_timings(encoder);
++	else
++		gen11_dsi_set_transcoder_timings(encoder, pipe_config);
+ }
+ 
+ /*
+@@ -1350,12 +1926,26 @@ static void gen11_dsi_enable(struct intel_atomic_state *state,
+ 	enum port port;
+ 	int ret;
+ 	bool huawei_drr_wxx =
+-		display->platform.alderlake_p &&
+-		intel_dsi->dual_link &&
+-		is_cmd_mode(intel_dsi) &&
+-		crtc_state->dsc.compression_enable &&
+-		crtc_state->hw.adjusted_mode.crtc_hdisplay == 2560 &&
+-		crtc_state->hw.adjusted_mode.crtc_vdisplay == 1600;
++		huawei_drr_wxx_firmware_phy_quirk(encoder, crtc_state);
++
++	if (intel_dsi->huawei_soft_blanked) {
++		/*
++		 * The CRTC, DSC engines, DSI transcoders and PHY never stopped.
++		 * Re-entering the normal enable sequence would overwrite the
++		 * firmware timing model and corrupt the cascaded panel stream.
++		 */
++		huawei_drr_wxx_dcs_short_pair(encoder,
++					       MIPI_DCS_SET_DISPLAY_ON,
++					       "unblank Display On");
++		intel_backlight_enable(crtc_state, conn_state);
++		intel_dsi_vbt_exec_sequence(intel_dsi, MIPI_SEQ_BACKLIGHT_ON);
++		intel_panel_prepare(crtc_state, conn_state);
++
++		intel_dsi->huawei_soft_blanked = false;
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: soft unblank complete; firmware pipeline untouched\n");
++		return;
++	}
+ 
+ 	/* Wa_1409054076:icl,jsl,ehl */
+ 	icl_apply_kvmr_pipe_a_wa(encoder, crtc->pipe, true);
+@@ -1368,20 +1958,35 @@ static void gen11_dsi_enable(struct intel_atomic_state *state,
+ 	 * intel_dsc_enable() has overwritten DSS_CTL1/2.
+ 	 */
+ 	if (huawei_drr_wxx) {
+-		configure_dual_link_mode(encoder, crtc_state);
+-		intel_de_rmw(display, ICL_PIPE_DSS_CTL1(crtc->pipe),
+-			     JOINER_ENABLE, 0);
++		if (huawei_drr_wxx_has_golden(encoder, crtc_state)) {
++			huawei_drr_wxx_restore_golden_dss(encoder, crtc_state);
++		} else {
++			configure_dual_link_mode(encoder, crtc_state);
++			intel_de_rmw(display, ICL_PIPE_DSS_CTL1(crtc->pipe),
++				     JOINER_ENABLE, 0);
++		}
+ 	}
+ 
+ 	/* step6d: enable dsi transcoder */
+ 	gen11_dsi_enable_transcoder(encoder);
+ 
+ 	if (huawei_drr_wxx) {
+-		intel_de_rmw(display, DSI_CMD_FRMCTL(PORT_A),
+-			     DSI_FRAME_UPDATE_REQUEST,
+-			     DSI_PERIODIC_FRAME_UPDATE_ENABLE);
++		if (huawei_drr_wxx_has_golden(encoder, crtc_state))
++			intel_de_write(display, DSI_CMD_FRMCTL(PORT_A),
++				       intel_dsi->huawei_golden.cmd_frmctl);
++		else
++			intel_de_rmw(display, DSI_CMD_FRMCTL(PORT_A),
++				     DSI_FRAME_UPDATE_REQUEST,
++				     DSI_PERIODIC_FRAME_UPDATE_ENABLE);
+ 		drm_info(display->drm,
+ 			 "Huawei DRR-WXX: restored DSI splitter and periodic command update\n");
++
++		if (READ_ONCE(i915_modparams.huawei_frame_kick)) {
++			intel_de_rmw(display, DSI_CMD_FRMCTL(PORT_A), 0,
++				     DSI_FRAME_UPDATE_REQUEST);
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: requested initial command-mode frame\n");
++		}
+ 	}
+ 
+ 	if (huawei_drr_wxx) {
+@@ -1392,6 +1997,8 @@ static void gen11_dsi_enable(struct intel_atomic_state *state,
+ 				 "Huawei DRR-WXX: post-DSC Display On port %c ret=%d\n",
+ 				 port_name(port), ret);
+ 		}
++		huawei_drr_wxx_dump_regs(encoder, crtc_state, "reinit");
++
+ 	}
+ 
+ 	intel_dsi_vbt_exec_sequence(intel_dsi, MIPI_SEQ_DISPLAY_ON);
+@@ -1412,18 +2019,50 @@ static void gen11_dsi_disable_transcoder(struct intel_encoder *encoder)
+ 	enum port port;
+ 	enum transcoder dsi_trans;
+ 
++	/*
++	 * Stop TE-triggered periodic frames before asking either transcoder to
++	 * settle. Otherwise port B can remain in STATE_ENABLE after port A has
++	 * stopped, and all later command-credit/ULPS waits fail as a consequence.
++	 */
++	if (is_cmd_mode(intel_dsi)) {
++		for_each_dsi_port(port, intel_dsi->ports)
++			intel_de_rmw(display, DSI_CMD_FRMCTL(port),
++				     DSI_PERIODIC_FRAME_UPDATE_ENABLE, 0);
++
++		for_each_dsi_port(port, intel_dsi->ports) {
++			if (intel_de_wait_for_clear_ms(display,
++						   DSI_CMD_FRMCTL(port),
++						   DSI_FRAME_IN_PROGRESS, 50))
++				drm_err(display->drm,
++					"DSI port %c frame did not drain: FRMCTL=%08x\n",
++					port_name(port),
++					intel_de_read(display,
++						      DSI_CMD_FRMCTL(port)));
++		}
++	}
++
++	/*
++	 * In port-sync mode the master cannot settle while the slave remains
++	 * enabled. Request disable on both halves before waiting on either.
++	 */
+ 	for_each_dsi_port(port, intel_dsi->ports) {
+ 		dsi_trans = dsi_port_to_transcoder(port);
+ 
+ 		/* disable transcoder */
+ 		intel_de_rmw(display, TRANSCONF(display, dsi_trans),
+ 			     TRANSCONF_ENABLE, 0);
++	}
+ 
++	for_each_dsi_port(port, intel_dsi->ports) {
++		dsi_trans = dsi_port_to_transcoder(port);
+ 		/* wait for transcoder to be disabled */
+ 		if (intel_de_wait_for_clear_ms(display, TRANSCONF(display, dsi_trans),
+ 					       TRANSCONF_STATE_ENABLE, 50))
+ 			drm_err(display->drm,
+-				"DSI trancoder not disabled\n");
++				"DSI port %c transcoder not disabled: TRANSCONF=%08x\n",
++				port_name(port),
++				intel_de_read(display,
++					      TRANSCONF(display, dsi_trans)));
+ 	}
+ }
+ 
+@@ -1434,7 +2073,7 @@ static void gen11_dsi_powerdown_panel(struct intel_encoder *encoder)
+ 	intel_dsi_vbt_exec_sequence(intel_dsi, MIPI_SEQ_DISPLAY_OFF);
+ 
+ 	/* ensure cmds dispatched to panel */
+-	wait_for_cmds_dispatched_to_panel(encoder);
++	intel_dsi_wait_for_cmds_dispatched_to_panel(encoder);
+ }
+ 
+ static void gen11_dsi_deconfigure_trancoder(struct intel_encoder *encoder)
+@@ -1453,18 +2092,27 @@ static void gen11_dsi_deconfigure_trancoder(struct intel_encoder *encoder)
+ 				     DSI_PERIODIC_FRAME_UPDATE_ENABLE, 0);
+ 	}
+ 
+-	/* put dsi link in ULPS */
++	/* Request ULPS on both halves before waiting; dual-link entry is coupled. */
+ 	for_each_dsi_port(port, intel_dsi->ports) {
+ 		dsi_trans = dsi_port_to_transcoder(port);
+ 		tmp = intel_de_read(display, DSI_LP_MSG(dsi_trans));
+ 		tmp |= LINK_ENTER_ULPS;
+ 		tmp &= ~LINK_ULPS_TYPE_LP11;
+ 		intel_de_write(display, DSI_LP_MSG(dsi_trans), tmp);
++	}
+ 
++	for_each_dsi_port(port, intel_dsi->ports) {
++		dsi_trans = dsi_port_to_transcoder(port);
+ 		ret = intel_de_wait_for_set_us(display, DSI_LP_MSG(dsi_trans),
+-					       LINK_IN_ULPS, 10);
++					       LINK_IN_ULPS,
++					       huawei_drr_wxx_device(display) ?
++					       HUAWEI_DSI_ULPS_TIMEOUT_US :
++					       DSI_ULPS_ENTRY_TIMEOUT_US);
+ 		if (ret)
+-			drm_err(display->drm, "DSI link not in ULPS\n");
++			drm_err(display->drm,
++				"DSI port %c link not in ULPS: LP_MSG=%08x\n",
++				port_name(port),
++				intel_de_read(display, DSI_LP_MSG(dsi_trans)));
+ 	}
+ 
+ 	/* disable ddi function */
+@@ -1553,6 +2201,22 @@ static void gen11_dsi_post_disable(struct intel_atomic_state *state,
+ 	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
+ 	struct intel_crtc *crtc = to_intel_crtc(old_crtc_state->uapi.crtc);
+ 
++	if (huawei_drr_wxx_soft_blank_quirk(old_crtc_state)) {
++		/*
++		 * Keep vblank, DSC, both DSI transcoders, DPLL and DPHY alive.
++		 * Do not execute VBT DISPLAY_OFF: after DCS 0x28 it also sends
++		 * DCS 0x10 (Sleep In), for which this VBT has no symmetric wake
++		 * sequence.  Only blank the display and preserve DDIC state.
++		 */
++		huawei_drr_wxx_dcs_short_pair(encoder,
++					       MIPI_DCS_SET_DISPLAY_OFF,
++					       "blank Display Off");
++		intel_dsi->huawei_soft_blanked = true;
++		drm_info(to_intel_display(encoder)->drm,
++			 "Huawei DRR-WXX: soft blank complete; link and vblank kept active\n");
++		return;
++	}
++
+ 	intel_crtc_vblank_off(old_crtc_state);
+ 
+ 	/* step2d,e: disable transcoder and wait */
+@@ -1876,10 +2540,11 @@ static bool gen11_dsi_initial_fastset_check(struct intel_encoder *encoder,
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+ 
+-	if (crtc_state->dsc.compression_enable &&
+-	    display->platform.alderlake_p &&
++	if (huawei_drr_wxx_device(display) &&
++	    crtc_state->dsc.compression_enable &&
+ 	    crtc_state->hw.adjusted_mode.crtc_hdisplay == 2560 &&
+ 	    crtc_state->hw.adjusted_mode.crtc_vdisplay == 1600) {
++		huawei_drr_wxx_snapshot_golden(encoder, crtc_state);
+ 		drm_info(display->drm,
+ 			 "Huawei DRR-WXX: preserving firmware DSC state during initial commit\n");
+ 		return true;
+@@ -1942,6 +2607,10 @@ static ssize_t gen11_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	ssize_t ret;
+ 	bool enable_lpdt = false;
+ 
++	/* The Gen11 receive FIFO unload path is not implemented. */
++	if (msg->rx_len)
++		return -EOPNOTSUPP;
++
+ 	ret = mipi_dsi_create_packet(&dsi_pkt, msg);
+ 	if (ret < 0)
+ 		return ret;
+@@ -1961,7 +2630,8 @@ static ssize_t gen11_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	//TODO: add payload receive code if needed
++	if (!huawei_drr_wxx_wait_for_packet_idle(intel_dsi_host))
++		return -ETIMEDOUT;
+ 
+ 	ret = sizeof(dsi_pkt.header) + dsi_pkt.payload_length;
+ 
+diff --git a/drivers/gpu/drm/i915/display/icl_dsi.h b/drivers/gpu/drm/i915/display/icl_dsi.h
+index 099fc50e35b4150fe6bbb97ab985dd15921c4ce2..401bd007ab6aa2fd0edbe0d1cc2c05c3265f5561 100644
+--- a/drivers/gpu/drm/i915/display/icl_dsi.h
++++ b/drivers/gpu/drm/i915/display/icl_dsi.h
+@@ -7,6 +7,7 @@
+ #define __ICL_DSI_H__
+ 
+ struct intel_bios_encoder_data;
++struct intel_atomic_state;
+ struct intel_crtc_state;
+ struct intel_display;
+ 
+@@ -14,4 +15,9 @@ void icl_dsi_init(struct intel_display *display,
+ 		  const struct intel_bios_encoder_data *devdata);
+ void icl_dsi_frame_update(struct intel_crtc_state *crtc_state);
+ 
++bool huawei_drr_wxx_platform(struct intel_display *display);
++bool huawei_drr_wxx_soft_blank_quirk(const struct intel_crtc_state *crtc_state);
++bool huawei_drr_wxx_quirk_in_state(struct intel_atomic_state *state);
++bool huawei_drr_wxx_is_soft_blanked(struct intel_display *display);
++
+ #endif /* __ICL_DSI_H__ */
+diff --git a/drivers/gpu/drm/i915/display/icl_dsi_regs.h b/drivers/gpu/drm/i915/display/icl_dsi_regs.h
+index 55ab57adcb0f7db5619bffb66e98a742108127db..61d029fbd63a2c5de4c47f87fadd24bb09f8fedb 100644
+--- a/drivers/gpu/drm/i915/display/icl_dsi_regs.h
++++ b/drivers/gpu/drm/i915/display/icl_dsi_regs.h
+@@ -31,7 +31,7 @@
+ #define ADL_MIPIO_DW(port, dw)		_MMIO(_ICL_COMBOPHY(port) + _ADL_MIPIO_REG + 4 * (dw))
+ #define   TX_ESC_CLK_DIV_PHY_SEL	REGBIT(16)
+ #define   TX_ESC_CLK_DIV_PHY_MASK	REG_GENMASK(23, 16)
+-#define   TX_ESC_CLK_DIV_PHY		REG_FIELD_PREP(TX_ESC_CLK_DIV_PHY_MASK, 0x7f)
++#define   TX_ESC_CLK_DIV_PHY(div)	REG_FIELD_PREP(TX_ESC_CLK_DIV_PHY_MASK, (div))
+ 
+ #define _DSI_CMD_FRMCTL_0		0x6b034
+ #define _DSI_CMD_FRMCTL_1		0x6b834
+diff --git a/drivers/gpu/drm/i915/display/intel_cdclk.c b/drivers/gpu/drm/i915/display/intel_cdclk.c
+index 7bc9b956554ba3ca7c741f07c52affd2c37563fe..d7e5d2f95e9623db78f284b4a40c51a9d6a39b0f 100644
+--- a/drivers/gpu/drm/i915/display/intel_cdclk.c
++++ b/drivers/gpu/drm/i915/display/intel_cdclk.c
+@@ -32,6 +32,7 @@
+ #include <drm/intel/step.h>
+ 
+ #include "hsw_ips.h"
++#include "icl_dsi.h"
+ #include "intel_atomic.h"
+ #include "intel_audio.h"
+ #include "intel_cdclk.h"
+@@ -2817,6 +2818,9 @@ intel_set_cdclk_pre_plane_update(struct intel_atomic_state *state)
+ 	if (!new_cdclk_state)
+ 		return;
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	if (!intel_cdclk_changed(&old_cdclk_state->actual,
+ 				 &new_cdclk_state->actual))
+ 		return;
+@@ -2872,6 +2876,9 @@ intel_set_cdclk_post_plane_update(struct intel_atomic_state *state)
+ 	if (!new_cdclk_state)
+ 		return;
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	if (!intel_cdclk_changed(&old_cdclk_state->actual,
+ 				 &new_cdclk_state->actual))
+ 		return;
+diff --git a/drivers/gpu/drm/i915/display/intel_display.c b/drivers/gpu/drm/i915/display/intel_display.c
+index c661286430ccdc9d58fd2f22cca4c3d7db317fab..83122af8efdf62900316d974a5d04315d10b2818 100644
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -97,6 +97,7 @@
+ #include "intel_hdmi.h"
+ #include "intel_hotplug.h"
+ #include "intel_initial_plane.h"
++#include "icl_dsi.h"
+ #include "intel_link_bw.h"
+ #include "intel_lt_phy.h"
+ #include "intel_lvds.h"
+@@ -1795,6 +1796,14 @@ static void hsw_crtc_disable(struct intel_atomic_state *state,
+ 	intel_encoders_disable(state, crtc);
+ 	intel_encoders_post_disable(state, crtc);
+ 
++	/*
++	 * The DRR-WXX DSI post-disable hook performed only a reversible
++	 * panel blank. Do not touch DPLL/DMC bookkeeping: the firmware pipe
++	 * is still scanning and will be reused by the matching enable path.
++	 */
++	if (huawei_drr_wxx_soft_blank_quirk(old_crtc_state))
++		return;
++
+ 	intel_dpll_disable(old_crtc_state);
+ 
+ 	intel_encoders_post_pll_disable(state, crtc);
+@@ -6766,6 +6775,22 @@ static void intel_enable_crtc(struct intel_atomic_state *state,
+ 	if (!intel_crtc_needs_modeset(new_crtc_state))
+ 		return;
+ 
++	/*
++	 * Logical DPMS-off left this one physical CRTC running. Bypass
++	 * hsw_crtc_enable(), which would otherwise rewrite DSC/PIPE_SRC and
++	 * wait on a newly reconstructed timing model. Encoder enable reduces
++	 * to DCS display-on/backlight restoration while soft_blanked is set.
++	 */
++	if (huawei_drr_wxx_soft_blank_quirk(new_crtc_state) &&
++	    huawei_drr_wxx_is_soft_blanked(display)) {
++		drm_WARN_ON(display->drm, !crtc->active);
++		intel_encoders_enable(state, crtc);
++		intel_crtc_enable_pipe_crc(crtc);
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: bypassed CRTC modeset during soft unblank\n");
++		return;
++	}
++
+ 	for_each_intel_crtc_in_pipe_mask_reverse(display, pipe_crtc,
+ 						 intel_crtc_joined_pipe_mask(new_crtc_state)) {
+ 		const struct intel_crtc_state *pipe_crtc_state =
+@@ -6912,6 +6937,17 @@ static void intel_old_crtc_state_disables(struct intel_atomic_state *state,
+ 
+ 	display->modeset.funcs->crtc_disable(state, crtc);
+ 
++	/*
++	 * Hardware deliberately remains active across DRR-WXX soft blank.
++	 * In particular, keep crtc->active true so the next enable commit can
++	 * distinguish this bridge state before entering hsw_crtc_enable().
++	 */
++	if (huawei_drr_wxx_soft_blank_quirk(old_crtc_state)) {
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: retained physical CRTC active state\n");
++		return;
++	}
++
+ 	for_each_intel_crtc_in_pipe_mask(display, pipe_crtc,
+ 					 intel_crtc_joined_pipe_mask(old_crtc_state)) {
+ 		const struct intel_crtc_state *new_pipe_crtc_state =
+@@ -7612,7 +7648,15 @@ static void intel_atomic_commit_tail(struct intel_atomic_state *state)
+ 	for_each_oldnew_intel_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state) {
+ 		intel_post_plane_update(state, crtc);
+ 
+-		intel_modeset_put_crtc_power_domains(crtc, &put_domains[crtc->pipe]);
++		/*
++		 * A DRR-WXX soft blank leaves the complete firmware pipeline live.
++		 * Retain its existing PIPE, TRANSCODER_DSI, DSC, display-core and
++		 * encoder power-domain references as one coherent set.
++		 */
++		if (!huawei_drr_wxx_soft_blank_quirk(old_crtc_state) &&
++		    !huawei_drr_wxx_soft_blank_quirk(new_crtc_state))
++			intel_modeset_put_crtc_power_domains(crtc,
++						     &put_domains[crtc->pipe]);
+ 
+ 		intel_modeset_verify_crtc(state, crtc);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_display_core.h b/drivers/gpu/drm/i915/display/intel_display_core.h
+index 09ce25a6d4b11bfdb61a5f8c892f0c2028c98ad0..5e9b43661b302d89cfd0c8b6e6203bfcb8a5c4fe 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_core.h
++++ b/drivers/gpu/drm/i915/display/intel_display_core.h
+@@ -6,6 +6,7 @@
+ #ifndef __INTEL_DISPLAY_CORE_H__
+ #define __INTEL_DISPLAY_CORE_H__
+ 
++#include <linux/atomic.h>
+ #include <linux/list.h>
+ #include <linux/llist.h>
+ #include <linux/mutex.h>
+@@ -386,6 +387,9 @@ struct intel_display {
+ 	struct {
+ 		/* VLV/CHV/BXT/GLK DSI MMIO register base address */
+ 		u32 mmio_base;
++
++		/* Raw Gen11+ TE interrupt counts for dual-link diagnostics. */
++		atomic64_t te_count[2];
+ 	} dsi;
+ 
+ 	struct {
+diff --git a/drivers/gpu/drm/i915/display/intel_display_debugfs.c b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+index 08004c1ba03f48f967cbbb0526cbccb3c29c892c..20e9fcf20d1a6b4960237c9c646879bd0a4042b9 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_debugfs.c
++++ b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+@@ -17,6 +17,7 @@
+ 
+ #include "hsw_ips.h"
+ #include "i9xx_wm_regs.h"
++#include "icl_dsi_regs.h"
+ #include "intel_alpm.h"
+ #include "intel_bo.h"
+ #include "intel_crtc.h"
+@@ -36,6 +37,7 @@
+ #include "intel_dp_mst.h"
+ #include "intel_dp_test.h"
+ #include "intel_drrs.h"
++#include "intel_dsi.h"
+ #include "intel_fb.h"
+ #include "intel_fbc.h"
+ #include "intel_fbdev.h"
+@@ -1319,6 +1321,166 @@ static const struct file_operations i915_joiner_fops = {
+ 	.write = i915_joiner_write
+ };
+ 
++/*
++ * Huawei MateBook E 2023 (DRR-WXX) DSI debug: raw DCS command
++ * injection for panel state inspection. Write-only protocol:
++ *   "w <a|b> <hex byte>..."   - DCS write using the current transfer mode
++ *   "l <a|b> <hex byte>..."   - force an LP DCS write
++ *   "h <a|b> <hex byte>..."   - force an HS DCS write
++ *   "r <a|b> <reg hex> <len>" - DCS read (currently unsupported)
++ *   "s <a|b>"                 - dump host status registers
++ * Port c is retained as a compatibility alias for the second link (port B).
++ * Reading the file back returns the result of the last command.
++ */
++static char huawei_dsi_cmd_result[320];
++static DEFINE_MUTEX(huawei_dsi_cmd_mutex);
++
++static ssize_t huawei_dsi_cmd_write(struct file *file,
++				    const char __user *ubuf,
++				    size_t len, loff_t *ppos)
++{
++	struct intel_connector *connector = file_inode(file)->i_private;
++	struct intel_display *display = to_intel_display(connector);
++	struct intel_encoder *encoder = intel_attached_encoder(connector);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	struct mipi_dsi_device *dsi;
++	struct ref_tracker *wakeref;
++	char buf[64], op = 0, portch = 0;
++	enum port port;
++	enum transcoder trans;
++	u8 payload[32];
++	int n = 0, pos, ret = 0;
++	ssize_t sret;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	if (sscanf(buf, " %c %c%n", &op, &portch, &pos) < 2)
++		return -EINVAL;
++
++	switch (portch) {
++	case 'a':
++	case 'A':
++		port = PORT_A;
++		break;
++	case 'b':
++	case 'B':
++	case 'c':
++	case 'C':
++		port = PORT_B;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!intel_dsi->dsi_hosts[port] || !intel_dsi->dsi_hosts[port]->device)
++		return -ENODEV;
++	dsi = intel_dsi->dsi_hosts[port]->device;
++	trans = port == PORT_A ? TRANSCODER_DSI_0 : TRANSCODER_DSI_1;
++
++	mutex_lock(&huawei_dsi_cmd_mutex);
++	wakeref = intel_display_power_get(display, POWER_DOMAIN_PORT_DSI);
++
++	if (op == 'w' || op == 'l' || op == 'h') {
++		unsigned int byte;
++		unsigned long mode_flags = dsi->mode_flags;
++		const char *transfer_mode = "inherited";
++
++		while (n < (int)sizeof(payload) &&
++		       sscanf(buf + pos, " %x%n", &byte, &ret) == 1) {
++			if (byte > U8_MAX) {
++				sret = -ERANGE;
++				goto out;
++			}
++			payload[n++] = byte;
++			pos += ret;
++			ret = 0;
++		}
++		if (!n) {
++			sret = -EINVAL;
++			goto out;
++		}
++		if (op == 'l') {
++			dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++			transfer_mode = "LP";
++		} else if (op == 'h') {
++			dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++			transfer_mode = "HS";
++		}
++		ret = mipi_dsi_dcs_write_buffer(dsi, payload, n);
++		dsi->mode_flags = mode_flags;
++		scnprintf(huawei_dsi_cmd_result, sizeof(huawei_dsi_cmd_result),
++			  "wr port=%c mode=%s n=%d ret=%d\n",
++			  port_name(port), transfer_mode, n, ret);
++	} else if (op == 'r') {
++		unsigned int reg, rlen;
++		u8 rb[32] = {};
++
++		if (sscanf(buf + pos, " %x %u", &reg, &rlen) != 2 ||
++		    rlen > sizeof(rb)) {
++			sret = -EINVAL;
++			goto out;
++		}
++		ret = mipi_dsi_dcs_read(dsi, reg, rb, rlen);
++		scnprintf(huawei_dsi_cmd_result,
++			  sizeof(huawei_dsi_cmd_result),
++			  "rd port=%c reg=%02x ret=%d: Gen11 RX unload is not implemented\n",
++			  port_name(port), reg, ret);
++	} else if (op == 's') {
++		scnprintf(huawei_dsi_cmd_result,
++			  sizeof(huawei_dsi_cmd_result),
++			  "status port=%c frmctl=%08x rxctl=%08x txctl=%08x txhdr=%08x "
++			  "mask=%08x ident=%08x lpmsg=%08x lprx_to=%08x ta_to=%08x "
++			  "te_count=%lld\n",
++			  port_name(port),
++			  intel_de_read(display, DSI_CMD_FRMCTL(port)),
++			  intel_de_read(display, DSI_CMD_RXCTL(trans)),
++			  intel_de_read(display, DSI_CMD_TXCTL(trans)),
++			  intel_de_read(display, DSI_CMD_TXHDR(trans)),
++			  intel_de_read(display, DSI_INTR_MASK_REG(port)),
++			  intel_de_read(display, DSI_INTR_IDENT_REG(port)),
++			  intel_de_read(display, DSI_LP_MSG(trans)),
++			  intel_de_read(display, DSI_LPRX_HOST_TO(trans)),
++			  intel_de_read(display, DSI_TA_TO(trans)),
++			  (long long)atomic64_read(&display->dsi.te_count[
++				  port == PORT_A ? 0 : 1]));
++	} else {
++		sret = -EINVAL;
++		goto out;
++	}
++
++	sret = len;
++out:
++	intel_display_power_put(display, POWER_DOMAIN_PORT_DSI, wakeref);
++	mutex_unlock(&huawei_dsi_cmd_mutex);
++	return sret;
++}
++
++static int huawei_dsi_cmd_show(struct seq_file *m, void *unused)
++{
++	mutex_lock(&huawei_dsi_cmd_mutex);
++	seq_puts(m, huawei_dsi_cmd_result);
++	mutex_unlock(&huawei_dsi_cmd_mutex);
++	return 0;
++}
++
++static int huawei_dsi_cmd_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, huawei_dsi_cmd_show, inode->i_private);
++}
++
++static const struct file_operations huawei_dsi_cmd_fops = {
++	.owner = THIS_MODULE,
++	.open = huawei_dsi_cmd_open,
++	.read = seq_read,
++	.write = huawei_dsi_cmd_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ /**
+  * intel_connector_debugfs_add - add i915 specific connector debugfs files
+  * @connector: pointer to a registered intel_connector
+@@ -1336,6 +1498,10 @@ void intel_connector_debugfs_add(struct intel_connector *connector)
+ 	if (!root)
+ 		return;
+ 
++	if (connector_type == DRM_MODE_CONNECTOR_DSI)
++		debugfs_create_file("i915_dsi_cmd", 0644, root,
++				    connector, &huawei_dsi_cmd_fops);
++
+ 	intel_drrs_connector_debugfs_add(connector);
+ 	intel_hdcp_connector_debugfs_add(connector);
+ 	intel_pps_connector_debugfs_add(connector);
+diff --git a/drivers/gpu/drm/i915/display/intel_display_irq.c b/drivers/gpu/drm/i915/display/intel_display_irq.c
+index 4a821b0674fdaf1c648eaff0743f91c8054b81c8..59a8fa6234dd081a61abfdff6916cb10a7bc8988 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_irq.c
++++ b/drivers/gpu/drm/i915/display/intel_display_irq.c
+@@ -1322,6 +1322,11 @@ static void gen11_dsi_te_interrupt_handler(struct intel_display *display,
+ 	enum port port;
+ 	u32 val;
+ 
++	if (te_trigger & DSI0_TE)
++		atomic64_inc(&display->dsi.te_count[0]);
++	if (te_trigger & DSI1_TE)
++		atomic64_inc(&display->dsi.te_count[1]);
++
+ 	/*
+ 	 * Incase of dual link, TE comes from DSI_1
+ 	 * this is to check if dual link is enabled
+diff --git a/drivers/gpu/drm/i915/display/intel_dsi.h b/drivers/gpu/drm/i915/display/intel_dsi.h
+index 9fcdabbf3740fc0ed3d5cc7714cd7a31cad7477a..5005718d41757bb15dc3f0d59ec97565f6343914 100644
+--- a/drivers/gpu/drm/i915/display/intel_dsi.h
++++ b/drivers/gpu/drm/i915/display/intel_dsi.h
+@@ -45,6 +45,7 @@ struct intel_dsi {
+ 
+ 	struct intel_dsi_host *dsi_hosts[I915_MAX_PORTS];
+ 	struct ref_tracker *io_wakeref[I915_MAX_PORTS];
++	bool huawei_soft_blanked;
+ 
+ 	/* GPIO Desc for panel and backlight control */
+ 	struct gpio_desc *gpio_panel;
+@@ -120,6 +121,32 @@ struct intel_dsi {
+ 	u16 panel_off_delay;
+ 	u16 panel_pwr_cycle_delay;
+ 	ktime_t panel_power_off_time;
++
++	/*
++	 * Huawei MateBook E 2023 (DRR-WXX): snapshot of the
++	 * firmware-programmed DSI transcoder/DSS registers, taken
++	 * while the inherited firmware configuration is untouched.
++	 * Indexed by DSI transcoder (TRANSCODER_DSI_0/1).
++	 */
++	struct {
++		bool valid;
++		u32 trans_htotal[2];
++		u32 trans_hsync[2];
++		u32 trans_vtotal[2];
++		u32 trans_vblank[2];
++		u32 trans_vsync[2];
++		u32 dss_ctl1;
++		u32 dss_ctl2;
++		u32 cmd_frmctl;
++		u32 intr_mask[2];
++		u32 pps_a[24];
++		u32 pps_c[24];
++		u32 rc_range_a[8];
++		u32 rc_range_c[8];
++		u32 rc_thresh_a[4];
++		u32 rc_thresh_c[4];
++		u32 pipe_misc;
++	} huawei_golden;
+ };
+ 
+ struct intel_dsi_host {
+@@ -172,6 +199,7 @@ struct intel_dsi_host *intel_dsi_host_init(struct intel_dsi *intel_dsi,
+ 					   const struct mipi_dsi_host_ops *funcs,
+ 					   enum port port);
+ void intel_dsi_wait_panel_power_cycle(struct intel_dsi *intel_dsi);
++void intel_dsi_wait_for_cmds_dispatched_to_panel(struct intel_encoder *encoder);
+ void intel_dsi_shutdown(struct intel_encoder *encoder);
+ 
+ #endif /* _INTEL_DSI_H */
+diff --git a/drivers/gpu/drm/i915/display/intel_dsi_vbt.c b/drivers/gpu/drm/i915/display/intel_dsi_vbt.c
+index fe12041e913cd45e20fb536508c57fc27b66cb20..61aed5aa2afe58317852ecc63aa0438c99c1f790 100644
+--- a/drivers/gpu/drm/i915/display/intel_dsi_vbt.c
++++ b/drivers/gpu/drm/i915/display/intel_dsi_vbt.c
+@@ -24,6 +24,7 @@
+  *
+  */
+ 
++#include <linux/dmi.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/gpio/machine.h>
+ #include <linux/mfd/intel_soc_pmic.h>
+@@ -39,6 +40,7 @@
+ #include <video/mipi_display.h>
+ 
+ #include "intel_de.h"
++#include "i915_params.h"
+ #include "intel_display_regs.h"
+ #include "intel_display_types.h"
+ #include "intel_display_utils.h"
+@@ -188,10 +190,17 @@ static const u8 *mipi_exec_send_packet(struct intel_dsi *intel_dsi,
+ 	return data;
+ }
+ 
+-static const u8 *mipi_exec_delay(struct intel_dsi *intel_dsi, const u8 *data)
++static const u8 *mipi_exec_delay_min(struct intel_dsi *intel_dsi,
++				     const u8 *data, u32 min_delay)
+ {
+ 	struct intel_display *display = to_intel_display(&intel_dsi->base);
+-	u32 delay = *((const u32 *) data);
++	u32 vbt_delay = get_unaligned_le32(data);
++	u32 delay = max(vbt_delay, min_delay);
++
++	if (delay != vbt_delay)
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: extending reset hold from %u to %u usecs\n",
++			 vbt_delay, delay);
+ 
+ 	drm_dbg_kms(display->drm, "%d usecs\n", delay);
+ 
+@@ -201,6 +210,25 @@ static const u8 *mipi_exec_delay(struct intel_dsi *intel_dsi, const u8 *data)
+ 	return data;
+ }
+ 
++static const u8 *mipi_exec_delay(struct intel_dsi *intel_dsi, const u8 *data)
++{
++	return mipi_exec_delay_min(intel_dsi, data, 0);
++}
++
++static bool huawei_drr_wxx_reset_timing_quirk(struct intel_dsi *intel_dsi,
++					      enum mipi_seq seq_id)
++{
++	struct intel_display *display = to_intel_display(&intel_dsi->base);
++
++	return seq_id == MIPI_SEQ_INIT_OTP &&
++		READ_ONCE(i915_modparams.huawei_reset_profile) == 1 &&
++		display->platform.alderlake_p &&
++		intel_dsi->dual_link &&
++		is_cmd_mode(intel_dsi) &&
++		dmi_match(DMI_SYS_VENDOR, "HUAWEI") &&
++		dmi_match(DMI_PRODUCT_NAME, "DRR-WXX");
++}
++
+ static void soc_gpio_set_value(struct intel_connector *connector, u8 gpio_index,
+ 			       const char *con_id, u8 idx, bool value)
+ {
+@@ -622,6 +650,10 @@ static void intel_dsi_vbt_exec(struct intel_dsi *intel_dsi,
+ 	struct intel_connector *connector = intel_dsi->attached_connector;
+ 	const u8 *data;
+ 	fn_mipi_elem_exec mipi_elem_exec;
++	bool huawei_reset_timing;
++	bool huawei_reset_done = false;
++	u8 huawei_reset_step = 0;
++	static const u32 huawei_reset_min_us[] = { 15000, 10000, 30000 };
+ 
+ 	if (drm_WARN_ON(display->drm,
+ 			seq_id >= ARRAY_SIZE(connector->panel.vbt.dsi.sequence)))
+@@ -635,6 +667,8 @@ static void intel_dsi_vbt_exec(struct intel_dsi *intel_dsi,
+ 
+ 	drm_dbg_kms(display->drm, "Starting MIPI sequence %d - %s\n",
+ 		    seq_id, sequence_name(seq_id));
++	huawei_reset_timing =
++		huawei_drr_wxx_reset_timing_quirk(intel_dsi, seq_id);
+ 
+ 	/* Skip Sequence Byte. */
+ 	data++;
+@@ -659,7 +693,31 @@ static void intel_dsi_vbt_exec(struct intel_dsi *intel_dsi,
+ 		if (mipi_elem_exec) {
+ 			const u8 *next = data + operation_size;
+ 
+-			data = mipi_elem_exec(intel_dsi, data);
++			/*
++			 * DRR-WXX embeds its reset triplet in INIT_OTP. The two
++			 * 100 us holds are much shorter than the 15/10/30 ms
++			 * sequence used by the upstream RM69380 panel driver.
++			 * Keep the VBT bytes immutable and clamp only the delay
++			 * immediately following each reset GPIO transition.
++			 */
++			if (huawei_reset_timing && !huawei_reset_done &&
++			    operation_byte == MIPI_SEQ_ELEM_GPIO &&
++			    operation_size >= 3 && data[1] == 0 &&
++			    huawei_reset_step < ARRAY_SIZE(huawei_reset_min_us))
++				huawei_reset_step++;
++
++			if (huawei_reset_timing && !huawei_reset_done &&
++			    operation_byte == MIPI_SEQ_ELEM_DELAY &&
++			    operation_size == sizeof(u32) &&
++			    huawei_reset_step > 0) {
++				data = mipi_exec_delay_min(intel_dsi, data,
++					huawei_reset_min_us[huawei_reset_step - 1]);
++				if (huawei_reset_step ==
++				    ARRAY_SIZE(huawei_reset_min_us))
++					huawei_reset_done = true;
++			} else {
++				data = mipi_elem_exec(intel_dsi, data);
++			}
+ 
+ 			/* Consistency check if we have size. */
+ 			if (operation_size && data != next) {
+diff --git a/drivers/gpu/drm/i915/display/intel_modeset_verify.c b/drivers/gpu/drm/i915/display/intel_modeset_verify.c
+index 2ec17c2bfe0fe23497b989846f2c771042542201..7a99b441f250a546ea5c0465e51daaff5e491e0e 100644
+--- a/drivers/gpu/drm/i915/display/intel_modeset_verify.c
++++ b/drivers/gpu/drm/i915/display/intel_modeset_verify.c
+@@ -8,6 +8,7 @@
+ #include <drm/drm_atomic_state_helper.h>
+ #include <drm/drm_print.h>
+ 
++#include "icl_dsi.h"
+ #include "intel_atomic.h"
+ #include "intel_crtc.h"
+ #include "intel_crtc_state_dump.h"
+@@ -237,6 +238,10 @@ void intel_modeset_verify_crtc(struct intel_atomic_state *state,
+ 	const struct intel_crtc_state *new_crtc_state =
+ 		intel_atomic_get_new_crtc_state(state, crtc);
+ 
++	/* Soft blank intentionally bridges an inactive uAPI state to live HW. */
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	if (!intel_crtc_needs_modeset(new_crtc_state) &&
+ 	    !intel_crtc_needs_fastset(new_crtc_state))
+ 		return;
+@@ -250,6 +255,9 @@ void intel_modeset_verify_crtc(struct intel_atomic_state *state,
+ 
+ void intel_modeset_verify_disabled(struct intel_atomic_state *state)
+ {
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	verify_encoder_state(state);
+ 	verify_connector_state(state, NULL);
+ 	intel_dpll_verify_disabled(state);
+diff --git a/drivers/gpu/drm/i915/display/intel_vdsc.c b/drivers/gpu/drm/i915/display/intel_vdsc.c
+index 40c055e0fa66f33cfc5b3959ab70ecb291c97403..b3fd6cd7106d43a3e9af87da42baca51090f83c7 100644
+--- a/drivers/gpu/drm/i915/display/intel_vdsc.c
++++ b/drivers/gpu/drm/i915/display/intel_vdsc.c
+@@ -5,12 +5,15 @@
+  * Author: Gaurav K Singh <gaurav.k.singh@intel.com>
+  *         Manasi Navare <manasi.d.navare@intel.com>
+  */
++#include <linux/delay.h>
+ #include <linux/limits.h>
+ 
+ #include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_fixed.h>
+ #include <drm/drm_print.h>
+ 
++#include "i915_drv.h"
++#include "i915_params.h"
+ #include "intel_crtc.h"
+ #include "intel_de.h"
+ #include "intel_display_types.h"
+@@ -777,6 +780,37 @@ static void intel_dsc_pps_configure(const struct intel_crtc_state *crtc_state)
+ 	}
+ }
+ 
++static void huawei_drr_wxx_dcs_pair(struct intel_encoder *encoder,
++				    u8 command, u8 value,
++				    const char *name)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
++	u8 payload[] = { command, value };
++	enum port port;
++
++	for_each_dsi_port(port, intel_dsi->ports) {
++		struct mipi_dsi_device *dsi = intel_dsi->dsi_hosts[port]->device;
++		unsigned long mode_flags = dsi->mode_flags;
++		u8 channel = dsi->channel;
++		int ret;
++
++		/* The VBT and both upstream Raydium drivers use LP for MCS. */
++		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++		dsi->channel = 0;
++		ret = mipi_dsi_dcs_write_buffer(dsi, payload, sizeof(payload));
++		dsi->channel = channel;
++		dsi->mode_flags = mode_flags;
++
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: post-DSC %s port %c LP ret=%d\n",
++			 name, port_name(port), ret);
++	}
++
++	/* Keep the cascaded master/slave pair on the same command phase. */
++	intel_dsi_wait_for_cmds_dispatched_to_panel(encoder);
++}
++
+ void intel_dsc_dsi_pps_write(struct intel_encoder *encoder,
+ 			     const struct intel_crtc_state *crtc_state)
+ {
+@@ -785,6 +819,8 @@ void intel_dsc_dsi_pps_write(struct intel_encoder *encoder,
+ 	struct intel_dsi *intel_dsi = enc_to_intel_dsi(encoder);
+ 	struct mipi_dsi_device *dsi;
+ 	struct drm_dsc_picture_parameter_set pps;
++	bool huawei_drr_wxx = false;
++	int huawei_panel_dsc_mode = 3;
+ 	enum port port;
+ 	int ret;
+ 
+@@ -792,45 +828,208 @@ void intel_dsc_dsi_pps_write(struct intel_encoder *encoder,
+ 		return;
+ 
+ 	/*
+-	 * The two source DSC engines process the full 2560-pixel image, but
+-	 * each DSI link and panel half receives one 1280-pixel DSC stream.
++	 * Huawei DRR-WXX experimentation knob (i915.huawei_pps_width):
++	 *   <0: skip panel PPS/compression; DDIC selector remains independent
++	 *    0: send a per-link PPS with pic_width halved to 1280
++	 *  >0: send the PPS with pic_width forced to the given value
+ 	 */
+ 	if (display->platform.alderlake_p &&
+ 	    intel_dsi->dual_link &&
+ 	    crtc_state->dsc.slice_config.streams_per_pipe == 2 &&
+-	    panel_cfg.pic_width == 2560 &&
+ 	    panel_cfg.pic_height == 1600) {
+-		panel_cfg.pic_width /=
+-			crtc_state->dsc.slice_config.streams_per_pipe;
++		int pps_width = i915_modparams.huawei_pps_width;
++
++		huawei_drr_wxx = true;
++		huawei_panel_dsc_mode = READ_ONCE(i915_modparams.huawei_panel_dsc_mode);
++		if (huawei_panel_dsc_mode < 0 || huawei_panel_dsc_mode > 3) {
++			drm_err(display->drm,
++				"Huawei DRR-WXX: invalid panel DSC mode %d, using 3\n",
++				huawei_panel_dsc_mode);
++			huawei_panel_dsc_mode = 3;
++		}
++
++		if (pps_width < 0) {
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: legacy skip of panel PPS/compression (huawei_pps_width=%d)\n",
++				 pps_width);
++			huawei_panel_dsc_mode = 0;
++		}
++
++		if (intel_dsi->huawei_golden.valid) {
++			/*
++			 * Send the panel the exact DSC parameters the
++			 * firmware programmed into the pipe DSC engines.
++			 * i915's own recomputed config differs in fields
++			 * the DDICs cannot decode (e.g. line_buf_depth
++			 * from a quirky VBT), leaving four/two garbled
++			 * regions on the panel.
++			 */
++			const u32 *r = intel_dsi->huawei_golden.pps_a;
++
++			panel_cfg.dsc_version_major = 1;
++			panel_cfg.dsc_version_minor =
++				REG_FIELD_GET(DSC_PPS0_VER_MINOR_MASK, r[0]);
++			panel_cfg.bits_per_component =
++				REG_FIELD_GET(DSC_PPS0_BPC_MASK, r[0]);
++			panel_cfg.line_buf_depth =
++				REG_FIELD_GET(DSC_PPS0_LINE_BUF_DEPTH_MASK, r[0]);
++			panel_cfg.block_pred_enable = r[0] & DSC_PPS0_BLOCK_PREDICTION;
++			panel_cfg.convert_rgb = r[0] & DSC_PPS0_COLOR_SPACE_CONVERSION;
++			panel_cfg.simple_422 = 0;
++			panel_cfg.native_422 = 0;
++			panel_cfg.native_420 = 0;
++			panel_cfg.vbr_enable = 0;
++			panel_cfg.bits_per_pixel =
++				REG_FIELD_GET(DSC_PPS1_BPP_MASK, r[1]);
++			panel_cfg.pic_height =
++				REG_FIELD_GET(DSC_PPS2_PIC_HEIGHT_MASK, r[2]);
++			panel_cfg.pic_width =
++				REG_FIELD_GET(DSC_PPS2_PIC_WIDTH_MASK, r[2]);
++			panel_cfg.slice_height =
++				REG_FIELD_GET(DSC_PPS3_SLICE_HEIGHT_MASK, r[3]);
++			panel_cfg.slice_width =
++				REG_FIELD_GET(DSC_PPS3_SLICE_WIDTH_MASK, r[3]);
++			panel_cfg.initial_dec_delay =
++				REG_FIELD_GET(DSC_PPS4_INITIAL_DEC_DELAY_MASK, r[4]);
++			panel_cfg.initial_xmit_delay =
++				REG_FIELD_GET(DSC_PPS4_INITIAL_XMIT_DELAY_MASK, r[4]);
++			panel_cfg.scale_decrement_interval =
++				REG_FIELD_GET(DSC_PPS5_SCALE_DEC_INT_MASK, r[5]);
++			panel_cfg.scale_increment_interval =
++				REG_FIELD_GET(DSC_PPS5_SCALE_INC_INT_MASK, r[5]);
++			panel_cfg.initial_scale_value =
++				REG_FIELD_GET(DSC_PPS6_INITIAL_SCALE_VALUE_MASK, r[6]);
++			panel_cfg.first_line_bpg_offset =
++				REG_FIELD_GET(DSC_PPS6_FIRST_LINE_BPG_OFFSET_MASK, r[6]);
++			panel_cfg.flatness_min_qp =
++				REG_FIELD_GET(DSC_PPS6_FLATNESS_MIN_QP_MASK, r[6]);
++			panel_cfg.flatness_max_qp =
++				REG_FIELD_GET(DSC_PPS6_FLATNESS_MAX_QP_MASK, r[6]);
++			panel_cfg.nfl_bpg_offset =
++				REG_FIELD_GET(DSC_PPS7_NFL_BPG_OFFSET_MASK, r[7]);
++			panel_cfg.slice_bpg_offset =
++				REG_FIELD_GET(DSC_PPS7_SLICE_BPG_OFFSET_MASK, r[7]);
++			panel_cfg.initial_offset =
++				REG_FIELD_GET(DSC_PPS8_INITIAL_OFFSET_MASK, r[8]);
++			panel_cfg.final_offset =
++				REG_FIELD_GET(DSC_PPS8_FINAL_OFFSET_MASK, r[8]);
++			panel_cfg.rc_model_size =
++				REG_FIELD_GET(DSC_PPS9_RC_MODEL_SIZE_MASK, r[9]);
++			panel_cfg.rc_edge_factor =
++				REG_FIELD_GET(DSC_PPS9_RC_EDGE_FACTOR_MASK, r[9]);
++			panel_cfg.rc_quant_incr_limit0 =
++				REG_FIELD_GET(DSC_PPS10_RC_QUANT_INC_LIMIT0_MASK, r[10]);
++			panel_cfg.rc_quant_incr_limit1 =
++				REG_FIELD_GET(DSC_PPS10_RC_QUANT_INC_LIMIT1_MASK, r[10]);
++			panel_cfg.rc_tgt_offset_high =
++				REG_FIELD_GET(DSC_PPS10_RC_TGT_OFF_HIGH_MASK, r[10]);
++			panel_cfg.rc_tgt_offset_low =
++				REG_FIELD_GET(DSC_PPS10_RC_TGT_OFF_LOW_MASK, r[10]);
++			panel_cfg.slice_chunk_size =
++				REG_FIELD_GET(DSC_PPS16_SLICE_CHUNK_SIZE_MASK, r[16]);
++		}
++
++		if (pps_width > 0)
++			panel_cfg.pic_width = pps_width;
+ 
+ 		drm_info(display->drm,
+-			 "Huawei DRR-WXX: sending per-link DSC PPS width=%u slice=%u\n",
++			 "Huawei DRR-WXX: sending DSC PPS width=%u slice=%u\n",
+ 			 panel_cfg.pic_width, panel_cfg.slice_width);
+ 	}
+ 
+-	/*
+-	 * INIT_OTP contains DCS Display On (0x29). Put the panel back into
+-	 * Display Off before changing its DSC PPS and compression mode.
+-	 */
+-	if (display->platform.alderlake_p &&
+-	    intel_dsi->dual_link &&
+-	    crtc_state->dsc.slice_config.streams_per_pipe == 2 &&
+-	    panel_cfg.pic_width == 1280 &&
+-	    panel_cfg.pic_height == 1600) {
+-		for_each_dsi_port(port, intel_dsi->ports) {
+-			dsi = intel_dsi->dsi_hosts[port]->device;
+-			ret = mipi_dsi_dcs_set_display_off(dsi);
++	drm_dsc_pps_payload_pack(&pps, &panel_cfg);
++
++	if (huawei_drr_wxx)
++		drm_info(display->drm,
++			 "Huawei DRR-WXX: panel PPS: w=%u h=%u slice=%ux%u bpp=%u.%u payload=%*ph\n",
++			 panel_cfg.pic_width, panel_cfg.pic_height,
++			 panel_cfg.slice_width, panel_cfg.slice_height,
++			 panel_cfg.bits_per_pixel >> 4,
++			 panel_cfg.bits_per_pixel & 0xf,
++			 (int)sizeof(pps), &pps);
++
++	if (huawei_drr_wxx) {
++		int ddic_fps = READ_ONCE(i915_modparams.huawei_ddic_fps);
++
++		/*
++		 * The VBT treats the cascaded DDICs as a lock-step pair: every
++		 * vendor command is sent to A and B before advancing to the next
++		 * command.  Do the same for DSC setup.  In particular, never put
++		 * the master into compression mode before the slave has received
++		 * its PPS.  Drain each phase, then honour the settling time used by
++		 * the upstream Raydium RM692E5 sequence before starting source DSC.
++		 *
++		 * INIT_OTP already completed Display On and waited 85 ms.  Sending
++		 * Display Off here was an unverified addition and raced the PPS with
++		 * the DDIC's display-off transition, so leave the panel on as the
++		 * public Raydium sequence does.
++		 */
++		if (huawei_panel_dsc_mode & BIT(0)) {
++			for_each_dsi_port(port, intel_dsi->ports) {
++				dsi = intel_dsi->dsi_hosts[port]->device;
++				ret = mipi_dsi_picture_parameter_set(dsi, &pps);
++				drm_info(display->drm,
++					 "Huawei DRR-WXX: DSC PPS port %c ret=%d\n",
++					 port_name(port), ret);
++			}
++			intel_dsi_wait_for_cmds_dispatched_to_panel(encoder);
++		} else {
+ 			drm_info(display->drm,
+-				 "Huawei DRR-WXX: pre-PPS Display Off port %c ret=%d\n",
+-				 port_name(port), ret);
++				 "Huawei DRR-WXX: panel PPS disabled by DSC mode %d\n",
++				 huawei_panel_dsc_mode);
+ 		}
+-	}
+ 
+-	drm_dsc_pps_payload_pack(&pps, &panel_cfg);
++		if (huawei_panel_dsc_mode & BIT(1)) {
++			for_each_dsi_port(port, intel_dsi->ports) {
++				dsi = intel_dsi->dsi_hosts[port]->device;
++				ret = mipi_dsi_compression_mode(dsi, true);
++				drm_info(display->drm,
++					 "Huawei DRR-WXX: compression enable port %c ret=%d\n",
++					 port_name(port), ret);
++			}
++			intel_dsi_wait_for_cmds_dispatched_to_panel(encoder);
++		} else {
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: panel compression command disabled by DSC mode %d\n",
++				 huawei_panel_dsc_mode);
++		}
++
++		if (huawei_panel_dsc_mode) {
++			msleep(30);
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: cascaded DSC setup settled for 30 ms\n");
++		}
++
++		/*
++		 * RM692E5 selects the DDIC refresh state only after PPS,
++		 * compression enable and a 28 ms settle.  DRR-WXX's VBT has the
++		 * same FE40/BD00 and FE40/BD05 command templates, but executes
++		 * BD05 before i915 sends PPS.  Re-latch the selected state after the
++		 * DSC transaction so the panel and the fixed 60 Hz host mode agree.
++		 */
++		if (ddic_fps >= 0 && ddic_fps <= U8_MAX) {
++			huawei_drr_wxx_dcs_pair(encoder, 0xfe, 0x40,
++					    "select page 40");
++			huawei_drr_wxx_dcs_pair(encoder, 0xbd, ddic_fps,
++					    "write refresh selector");
++			huawei_drr_wxx_dcs_pair(encoder, 0xfe, 0x00,
++					    "return page 00");
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: post-DSC Raydium selector BD=%02x complete\n",
++				 ddic_fps);
++		} else if (ddic_fps == -1) {
++			drm_info(display->drm,
++				 "Huawei DRR-WXX: post-DSC Raydium selector disabled\n");
++		} else {
++			drm_err(display->drm,
++				"Huawei DRR-WXX: invalid DDIC selector %d; not sent\n",
++				ddic_fps);
++		}
++		return;
++	}
+ 
+ 	for_each_dsi_port(port, intel_dsi->ports) {
+ 		dsi = intel_dsi->dsi_hosts[port]->device;
+-
+ 		mipi_dsi_picture_parameter_set(dsi, &pps);
+ 		mipi_dsi_compression_mode(dsi, true);
+ 	}
+@@ -1136,6 +1335,10 @@ void intel_dsc_get_config(struct intel_crtc_state *crtc_state)
+ 		crtc_state->dsc.slice_config.streams_per_pipe = 3;
+ 	else if (dss_ctl1 & JOINER_ENABLE && dss_ctl2 & VDSC1_ENABLE)
+ 		crtc_state->dsc.slice_config.streams_per_pipe = 2;
++	else if (transcoder_is_dsi(cpu_transcoder) &&
++		 dss_ctl1 & SPLITTER_ENABLE && dss_ctl2 & VDSC1_ENABLE)
++		/* Dual-link DSI uses two split streams without DSC joiner mode. */
++		crtc_state->dsc.slice_config.streams_per_pipe = 2;
+ 	else
+ 		crtc_state->dsc.slice_config.streams_per_pipe = 1;
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_wm.c b/drivers/gpu/drm/i915/display/intel_wm.c
+index b4aded774ce66fa0dd12e5319dcab80d4b10cb2a..f926b8f5889cc4e36f61fe71d150eca8d8785208 100644
+--- a/drivers/gpu/drm/i915/display/intel_wm.c
++++ b/drivers/gpu/drm/i915/display/intel_wm.c
+@@ -8,6 +8,7 @@
+ #include <drm/drm_print.h>
+ 
+ #include "i9xx_wm.h"
++#include "icl_dsi.h"
+ #include "intel_display_core.h"
+ #include "intel_display_types.h"
+ #include "intel_wm.h"
+@@ -90,6 +91,9 @@ void intel_optimize_watermarks(struct intel_atomic_state *state,
+ {
+ 	struct intel_display *display = to_intel_display(state);
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	if (display->wm.funcs->optimize_watermarks)
+ 		display->wm.funcs->optimize_watermarks(state, crtc);
+ }
+diff --git a/drivers/gpu/drm/i915/display/skl_watermark.c b/drivers/gpu/drm/i915/display/skl_watermark.c
+index a4ce21d4c0245aeed558d0e4990e6f6ab1c92c6d..b04faeec068a13b78cf7ccbbbd462236d3c4d004 100644
+--- a/drivers/gpu/drm/i915/display/skl_watermark.c
++++ b/drivers/gpu/drm/i915/display/skl_watermark.c
+@@ -10,6 +10,7 @@
+ #include <drm/intel/intel_pcode_regs.h>
+ 
+ #include "i9xx_wm.h"
++#include "icl_dsi.h"
+ #include "intel_atomic.h"
+ #include "intel_bw.h"
+ #include "intel_cdclk.h"
+@@ -275,6 +276,9 @@ void intel_sagv_pre_plane_update(struct intel_atomic_state *state)
+ 	if (!intel_has_sagv(display))
+ 		return;
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	if (DISPLAY_VER(display) >= 11)
+ 		icl_sagv_pre_plane_update(state);
+ 	else
+@@ -295,6 +299,9 @@ void intel_sagv_post_plane_update(struct intel_atomic_state *state)
+ 	if (!intel_has_sagv(display))
+ 		return;
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	if (DISPLAY_VER(display) >= 11)
+ 		icl_sagv_post_plane_update(state);
+ 	else
+@@ -3660,6 +3667,9 @@ void intel_dbuf_pre_plane_update(struct intel_atomic_state *state)
+ 	if (!new_dbuf_state)
+ 		return;
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	old_slices = old_dbuf_state->enabled_slices;
+ 	new_slices = old_dbuf_state->enabled_slices | new_dbuf_state->enabled_slices;
+ 
+@@ -3683,6 +3693,9 @@ void intel_dbuf_post_plane_update(struct intel_atomic_state *state)
+ 	if (!new_dbuf_state)
+ 		return;
+ 
++	if (huawei_drr_wxx_quirk_in_state(state))
++		return;
++
+ 	old_slices = old_dbuf_state->enabled_slices | new_dbuf_state->enabled_slices;
+ 	new_slices = new_dbuf_state->enabled_slices;
+ 
+diff --git a/drivers/gpu/drm/i915/i915_params.c b/drivers/gpu/drm/i915/i915_params.c
+index 34ed82bb1b1a89cd6b10a0e7dd5f4fff4712ec6b..f07581907fab9252f5444c8f73b0a9319b86affd 100644
+--- a/drivers/gpu/drm/i915/i915_params.c
++++ b/drivers/gpu/drm/i915/i915_params.c
+@@ -125,6 +125,35 @@ i915_param_named_unsafe(lmem_size, uint, 0400,
+ i915_param_named_unsafe(lmem_bar_size, uint, 0400,
+ 			"Set the lmem bar size(in MiB).");
+ 
++i915_param_named(huawei_pps_width, int, 0600,
++		 "Huawei DRR-WXX DSI panel DSC PPS picture width override: "
++		 "0=per-link 1280, 2560=full width (default), "
++		 "-1=skip panel PPS and compression command");
++
++i915_param_named(huawei_panel_dsc_mode, int, 0600,
++		 "Huawei DRR-WXX panel DSC command mask: "
++		 "bit0=send PPS, bit1=enable compression (default: 3)");
++
++i915_param_named(huawei_ddic_fps, int, 0600,
++		 "Huawei DRR-WXX post-DSC Raydium BD selector: "
++		 "5=60 Hz on DRR-WXX (default), 0=120 Hz, -1=do not send");
++
++i915_param_named(huawei_reset_profile, int, 0600,
++		 "Huawei DRR-WXX panel reset timing: "
++		 "0=firmware VBT timings (default), 1=RM69380-safe minimum timings");
++
++i915_param_named(huawei_soft_blank, bool, 0600,
++		 "Huawei DRR-WXX: preserve the firmware DSI/DSC pipeline across "
++		 "display power-off and use DCS display off/on only (default: true)");
++
++i915_param_named(huawei_frame_kick, bool, 0600,
++		 "Huawei DRR-WXX: request one command-mode frame after re-enable "
++		 "(default: false)");
++
++i915_param_named(huawei_vbt_serialize, bool, 0600,
++		 "Huawei DRR-WXX: wait for each DSI packet to leave its host FIFO, "
++		 "serializing master/slave VBT commands (default: false)");
++
+ #if IS_ENABLED(CONFIG_DRM_I915_REPLAY_GPU_HANGS_API)
+ i915_param_named(enable_debug_only_api, bool, 0400,
+ 		 "Enable support for unstable debug only userspace API. (default:false)");
+diff --git a/drivers/gpu/drm/i915/i915_params.h b/drivers/gpu/drm/i915/i915_params.h
+index 4d9d4cd3220d1bcf30756211a1b21b76f981f0c6..0101251cb8ee915f94ef6a2c9da9a3a6bb343977 100644
+--- a/drivers/gpu/drm/i915/i915_params.h
++++ b/drivers/gpu/drm/i915/i915_params.h
+@@ -59,7 +59,14 @@ struct drm_printer;
+ 	param(unsigned int, request_timeout_ms, CONFIG_DRM_I915_REQUEST_TIMEOUT, CONFIG_DRM_I915_REQUEST_TIMEOUT ? 0600 : 0) \
+ 	param(unsigned int, lmem_size, 0, 0400) \
+ 	param(unsigned int, lmem_bar_size, 0, 0400) \
++	param(int, huawei_pps_width, 2560, 0600) \
++	param(int, huawei_panel_dsc_mode, 3, 0600) \
++	param(int, huawei_ddic_fps, 5, 0600) \
++	param(int, huawei_reset_profile, 0, 0600) \
+ 	/* leave bools at the end to not create holes */ \
++	param(bool, huawei_soft_blank, true, 0600) \
++	param(bool, huawei_frame_kick, false, 0600) \
++	param(bool, huawei_vbt_serialize, false, 0600) \
+ 	param(bool, enable_hangcheck, true, 0600) \
+ 	param(bool, error_capture, true, IS_ENABLED(CONFIG_DRM_I915_CAPTURE_ERROR) ? 0600 : 0) \
+ 	param(bool, enable_gvt, false, IS_ENABLED(CONFIG_DRM_I915_GVT) ? 0400 : 0) \

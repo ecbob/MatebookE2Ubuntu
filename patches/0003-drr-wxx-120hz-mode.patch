@@ -1,0 +1,36 @@
+From: ecbob <ecbob@localhost>
+Subject: [PATCH 3/4] drm/i915: register 120 Hz variant of DSI panel fixed mode
+
+The DRR-WXX (8086:46aa) DSI panel supports 120 Hz (DDIC BD00), but
+the VBT only carries the 60 Hz mode. Register a clock-doubled
+120 Hz duplicate of the VBT LFP fixed mode for DSI connectors so
+userspace can select it. BD switching is handled at commit time.
+
+diff --git a/drivers/gpu/drm/i915/display/intel_panel.c b/drivers/gpu/drm/i915/display/intel_panel.c
+--- a/drivers/gpu/drm/i915/display/intel_panel.c
++++ b/drivers/gpu/drm/i915/display/intel_panel.c
+@@ -449,6 +449,25 @@ void intel_panel_add_vbt_lfp_fixed_mode(struct intel_connector *connector)
+ 	intel_panel_add_fixed_mode(connector,
+ 			   drm_mode_duplicate(display->drm, mode),
+ 			   "VBT LFP");
++
++	/*
++	 * DRR-WXX (8086:46aa) DSI panel supports 120 Hz (DDIC BD00).
++	 * The VBT only carries the 60 Hz mode; register a clock-doubled
++	 * 120 Hz variant. BD switching is handled at commit time.
++	 */
++	if (connector->base.connector_type == DRM_MODE_CONNECTOR_DSI &&
++	    mode->clock >= 300000 && mode->clock <= 450000) {
++		struct drm_display_mode *hz120;
++
++		hz120 = drm_mode_duplicate(display->drm, mode);
++		if (hz120) {
++			hz120->clock *= 2;
++			hz120->type = DRM_MODE_TYPE_DRIVER;
++			drm_mode_set_name(hz120);
++			list_add_tail(&hz120->head, &connector->panel.fixed_modes);
++		}
++	}
+ }
+ 
+ void intel_panel_add_vbt_sdvo_fixed_mode(struct intel_connector *connector)
