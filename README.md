@@ -58,4 +58,15 @@ scripts/   构建与安装脚本
 
 - 安装错误的显示模块可能导致黑屏。操作前准备可用的备份内核与
   nomodeset 启动项（或保留原版 i915.ko 以便回滚）。
-- 补丁 0001/0002 的版权归原作者（GPL-2.0-only）；0003/0004 为本仓新增。
+
+## 上游出处与许可证
+
+- 补丁 `0001`、`0002` 来自
+  [northws/matebook-e-oled-fix](https://github.com/northws/matebook-e-oled-fix)
+  （`patches/v7.2/`，其中 `0001` 的基础补丁源自
+  [muyuawa/matebook-e-2023-linux](https://github.com/muyuawa/matebook-e-2023-linux)），
+  均为 **GPL-2.0-only**，本仓原样收录、未作修改。
+- 补丁 `0003`、`0004`、本仓的 README、文档与脚本为原创，遵循
+  **MIT 许可证**（见根目录 `LICENSE`）。
+- 补丁针对的 Linux 内核源码本身为 **GPL-2.0-only**。
+- 详见 [`patches/NOTICE.md`](patches/NOTICE.md)。
